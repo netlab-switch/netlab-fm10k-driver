@@ -12,6 +12,7 @@
 #include <linux/prefetch.h>
 
 #include "fm10k.h"
+#include "fm10k_transaction.h"
 
 #define DRV_VERSION	"0.27.1-netlab"
 #define DRV_SUMMARY	"NetLab Switch OS fm10k Ethernet Switch Host Interface Driver"
@@ -29,6 +30,40 @@ MODULE_VERSION(DRV_VERSION);
 /* single workqueue for entire fm10k driver */
 struct workqueue_struct *fm10k_workqueue;
 
+static int fm10k_create_workqueue(void)
+{
+	fm10k_workqueue = alloc_workqueue("%s", WQ_MEM_RECLAIM, 0,
+					  fm10k_driver_name);
+	return fm10k_workqueue ? 0 : -ENOMEM;
+}
+
+static void fm10k_destroy_workqueue(void)
+{
+	destroy_workqueue(fm10k_workqueue);
+	fm10k_workqueue = NULL;
+}
+
+static void fm10k_add_packet_handler(void)
+{
+	dev_add_pack(&ies_packet_type);
+}
+
+static void fm10k_remove_packet_handler(void)
+{
+	dev_remove_pack(&ies_packet_type);
+}
+
+static const struct fm10k_module_lifecycle_ops fm10k_lifecycle_ops = {
+	.workqueue_create = fm10k_create_workqueue,
+	.workqueue_destroy = fm10k_destroy_workqueue,
+	.add_packet_handler = fm10k_add_packet_handler,
+	.remove_packet_handler = fm10k_remove_packet_handler,
+	.debugfs_init = fm10k_dbg_init,
+	.debugfs_exit = fm10k_dbg_exit,
+	.register_pci_driver = fm10k_register_pci_driver,
+	.unregister_pci_driver = fm10k_unregister_pci_driver,
+};
+
 /**
  * fm10k_init_module - Driver Registration Routine
  *
@@ -40,17 +75,7 @@ static int __init fm10k_init_module(void)
 	pr_info("%s - version %s\n", fm10k_driver_string, fm10k_driver_version);
 	pr_info("%s\n", fm10k_copyright);
 
-	/* create driver workqueue */
-	fm10k_workqueue = alloc_workqueue("%s", WQ_MEM_RECLAIM, 0,
-					  fm10k_driver_name);
-	if (!fm10k_workqueue)
-		return -ENOMEM;
-
-	dev_add_pack(&ies_packet_type);
-
-	fm10k_dbg_init();
-
-	return fm10k_register_pci_driver();
+	return fm10k_module_lifecycle_start(&fm10k_lifecycle_ops);
 }
 module_init(fm10k_init_module);
 
@@ -62,14 +87,7 @@ module_init(fm10k_init_module);
  **/
 static void __exit fm10k_exit_module(void)
 {
-	fm10k_unregister_pci_driver();
-
-	fm10k_dbg_exit();
-
-	dev_remove_pack(&ies_packet_type);
-
-	/* destroy driver workqueue */
-	destroy_workqueue(fm10k_workqueue);
+	fm10k_module_lifecycle_stop(&fm10k_lifecycle_ops);
 #ifdef HAVE_KFREE_RCU_BARRIER
 	rcu_barrier();
 #endif
@@ -1980,6 +1998,16 @@ static void fm10k_reset_msix_capability(struct fm10k_intfc *interface)
 	interface->msix_entries = NULL;
 }
 
+static void __fm10k_clear_queueing_scheme(struct fm10k_intfc *interface)
+{
+	WARN_ON(test_bit(__FM10K_QV_IRQ_REQUESTED, interface->state));
+
+	if (interface->num_q_vectors)
+		fm10k_free_q_vectors(interface);
+	if (interface->msix_entries)
+		fm10k_reset_msix_capability(interface);
+}
+
 /**
  * f10k_init_msix_capability - configure MSI-X capability
  * @interface: board private structure to initialize
@@ -2157,6 +2185,9 @@ int fm10k_init_queueing_scheme(struct fm10k_intfc *interface)
 {
 	int err;
 
+	if (fm10k_ring_topology_blocked(interface))
+		return -EBUSY;
+
 	/* Number of supported queues */
 	fm10k_set_num_queues(interface);
 
@@ -2200,6 +2231,24 @@ err_init_msix:
  **/
 void fm10k_clear_queueing_scheme(struct fm10k_intfc *interface)
 {
-	fm10k_free_q_vectors(interface);
-	fm10k_reset_msix_capability(interface);
+	if (fm10k_ring_topology_blocked(interface)) {
+		netdev_err(interface->netdev,
+			   "retaining queue topology because an I/O owner did not quiesce\n");
+		return;
+	}
+
+	__fm10k_clear_queueing_scheme(interface);
+}
+
+/**
+ * fm10k_terminal_clear_queueing_scheme - release queue topology at removal
+ * @interface: board private structure to clear queueing scheme on
+ *
+ * This is the sole terminal bypass of the retained-DMA topology guard.  The
+ * caller must first stop queue IRQs, disable PCI bus mastering and drain any
+ * pending transactions.
+ */
+void fm10k_terminal_clear_queueing_scheme(struct fm10k_intfc *interface)
+{
+	__fm10k_clear_queueing_scheme(interface);
 }

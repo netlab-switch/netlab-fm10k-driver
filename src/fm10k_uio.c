@@ -11,6 +11,7 @@ static inline struct fm10k_intfc *to_fm10k_intfc(struct uio_info *uio)
 static bool fm10k_uio_irq_can_arm(struct fm10k_intfc *interface)
 {
 	return test_bit(FM10K_FLAG_UIO_REGISTERED, interface->flags) &&
+	       test_bit(__FM10K_UIO_IRQ_REQUESTED, interface->state) &&
 	       !test_bit(__FM10K_UIO_IRQ_DISABLED, interface->state) &&
 	       READ_ONCE(interface->msix_entries);
 }
@@ -100,6 +101,8 @@ int fm10k_uio_request_irq(struct fm10k_intfc *interface)
 
 	if (!test_bit(FM10K_FLAG_UIO_REGISTERED, interface->flags))
 		return 0;
+	if (test_bit(__FM10K_UIO_IRQ_REQUESTED, interface->state))
+		return -EBUSY;
 
 	set_bit(__FM10K_UIO_IRQ_DISABLED, interface->state);
 	cancel_work_sync(&interface->uio_task);
@@ -108,6 +111,8 @@ int fm10k_uio_request_irq(struct fm10k_intfc *interface)
 	err = request_irq(entry->vector, fm10k_msix_uio, 0, uio->name, uio);
 	if (err)
 		return err;
+
+	set_bit(__FM10K_UIO_IRQ_REQUESTED, interface->state);
 
 	/* restore the interrupt state */
 	fm10k_uio_set_irq(interface, interface->uio_int_enable);
@@ -130,14 +135,14 @@ void fm10k_uio_free_irq(struct fm10k_intfc *interface)
 	struct fm10k_hw *hw = &interface->hw;
 	struct msix_entry *entry;
 
-	if (!test_bit(FM10K_FLAG_UIO_REGISTERED, interface->flags))
-		return;
-
 	set_bit(__FM10K_UIO_IRQ_DISABLED, interface->state);
 	cancel_work_sync(&interface->uio_task);
 
-	/* no uio IRQ to free if MSI-X is not enabled */
-	if (!interface->msix_entries)
+	if (!test_and_clear_bit(__FM10K_UIO_IRQ_REQUESTED,
+				interface->state))
+		return;
+
+	if (WARN_ON(!READ_ONCE(interface->msix_entries)))
 		return;
 
 	entry = &interface->msix_entries[FM10K_UIO_VECTOR];
@@ -202,6 +207,7 @@ int fm10k_uio_probe(struct fm10k_intfc *interface)
 		uio_unregister_device(uio);
 		return err;
 	}
+	set_bit(__FM10K_UIO_IRQ_REQUESTED, interface->state);
 
 	/* start interrupt with vector masked */
 	interface->uio_int_enable = false;

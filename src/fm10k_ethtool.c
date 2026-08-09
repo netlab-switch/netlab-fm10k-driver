@@ -4,6 +4,7 @@
 #include <linux/vmalloc.h>
 
 #include "fm10k.h"
+#include "fm10k_transaction.h"
 
 struct fm10k_stats {
 	/* The stat_string is expected to be a format string formatted using
@@ -526,6 +527,135 @@ static void fm10k_get_ringparam(struct net_device *netdev,
 	ring->rx_jumbo_pending = 0;
 }
 
+struct fm10k_ring_resize_context {
+	struct fm10k_intfc *interface;
+	struct fm10k_ring *staged_tx;
+	struct fm10k_ring *staged_rx;
+	u32 new_tx_count;
+	u32 new_rx_count;
+	unsigned int tx_queues;
+	unsigned int rx_queues;
+};
+
+static void fm10k_prepare_staged_ring(struct fm10k_ring *staged,
+				      const struct fm10k_ring *active,
+				      u32 count)
+{
+	memcpy(staged, active, sizeof(*staged));
+	staged->desc = NULL;
+	staged->tx_buffer = NULL;
+	staged->dma = 0;
+	staged->size = 0;
+	staged->count = count;
+}
+
+static int fm10k_stage_tx_ring(void *data, unsigned int index)
+{
+	struct fm10k_ring_resize_context *context = data;
+	struct fm10k_ring *staged = &context->staged_tx[index];
+
+	fm10k_prepare_staged_ring(staged,
+				  context->interface->tx_ring[index],
+				  context->new_tx_count);
+	return fm10k_setup_tx_resources(staged);
+}
+
+static int fm10k_stage_rx_ring(void *data, unsigned int index)
+{
+	struct fm10k_ring_resize_context *context = data;
+	struct fm10k_ring *staged = &context->staged_rx[index];
+
+	fm10k_prepare_staged_ring(staged,
+				  context->interface->rx_ring[index],
+				  context->new_rx_count);
+	staged->skb = NULL;
+	return fm10k_setup_rx_resources(staged);
+}
+
+static void fm10k_discard_staged_tx_ring(void *data, unsigned int index)
+{
+	struct fm10k_ring_resize_context *context = data;
+	struct fm10k_ring *ring = &context->staged_tx[index];
+
+	vfree(ring->tx_buffer);
+	if (ring->desc)
+		dma_free_coherent(ring->dev, ring->size,
+				  ring->desc, ring->dma);
+	ring->tx_buffer = NULL;
+	ring->desc = NULL;
+}
+
+static void fm10k_discard_staged_rx_ring(void *data, unsigned int index)
+{
+	struct fm10k_ring_resize_context *context = data;
+	struct fm10k_ring *ring = &context->staged_rx[index];
+
+	vfree(ring->rx_buffer);
+	if (ring->desc)
+		dma_free_coherent(ring->dev, ring->size,
+				  ring->desc, ring->dma);
+	ring->rx_buffer = NULL;
+	ring->desc = NULL;
+}
+
+static void fm10k_commit_staged_rings(void *data)
+{
+	struct fm10k_ring_resize_context *context = data;
+	struct fm10k_intfc *interface = context->interface;
+	unsigned int i;
+
+	for (i = 0; i < context->tx_queues; i++) {
+		fm10k_free_tx_resources(interface->tx_ring[i]);
+		memcpy(interface->tx_ring[i], &context->staged_tx[i],
+		       sizeof(struct fm10k_ring));
+	}
+
+	for (i = 0; i < context->rx_queues; i++) {
+		fm10k_free_rx_resources(interface->rx_ring[i]);
+		memcpy(interface->rx_ring[i], &context->staged_rx[i],
+		       sizeof(struct fm10k_ring));
+	}
+
+	if (context->tx_queues)
+		interface->tx_ring_count = context->new_tx_count;
+	if (context->rx_queues)
+		interface->rx_ring_count = context->new_rx_count;
+}
+
+static const struct fm10k_ring_resize_ops fm10k_ring_resize_ops = {
+	.stage_tx = fm10k_stage_tx_ring,
+	.stage_rx = fm10k_stage_rx_ring,
+	.discard_tx = fm10k_discard_staged_tx_ring,
+	.discard_rx = fm10k_discard_staged_rx_ring,
+	.commit = fm10k_commit_staged_rings,
+};
+
+static void fm10k_ring_resize_clear_reset(void *data)
+{
+	struct fm10k_intfc *interface = data;
+
+	clear_bit(__FM10K_RESETTING, interface->state);
+}
+
+static void fm10k_ring_resize_resume_macvlan(void *data)
+{
+	fm10k_resume_macvlan_task(data);
+}
+
+static void fm10k_ring_resize_request_recovery(void *data)
+{
+	struct fm10k_intfc *interface = data;
+
+	set_bit(FM10K_FLAG_RESET_REQUESTED, interface->flags);
+	fm10k_service_event_schedule(interface);
+}
+
+static const struct fm10k_ring_resize_exit_ops fm10k_ring_resize_exit_ops = {
+	.clear_reset = fm10k_ring_resize_clear_reset,
+	.resume_macvlan = fm10k_ring_resize_resume_macvlan,
+	.request_recovery = fm10k_ring_resize_request_recovery,
+};
+
 static int fm10k_set_ringparam(struct net_device *netdev,
 			       struct ethtool_ringparam *ring
 #ifdef HAVE_ETHTOOL_KERNEL_RINGPARAMS
@@ -537,7 +667,13 @@ static int fm10k_set_ringparam(struct net_device *netdev,
 			       )
 {
 	struct fm10k_intfc *interface = netdev_priv(netdev);
-	struct fm10k_ring *temp_ring;
+	struct fm10k_ring_resize_context context = {
+		.interface = interface,
+	};
+	struct fm10k_ring *staged_rings;
+	unsigned int staged_ring_count;
+	bool macvlan_suspended = false;
+	bool recovery_required = false;
 	int i, err = 0;
 	int up_err;
 	u32 reset_waits = 0;
@@ -569,6 +705,11 @@ static int fm10k_set_ringparam(struct net_device *netdev,
 		usleep_range(1000, 2000);
 	}
 
+	if (fm10k_ring_topology_blocked(interface)) {
+		err = -EBUSY;
+		goto clear_reset;
+	}
+
 	if (!netif_running(interface->netdev)) {
 		for (i = 0; i < interface->num_tx_queues; i++)
 			interface->tx_ring[i]->count = new_tx_count;
@@ -579,86 +720,45 @@ static int fm10k_set_ringparam(struct net_device *netdev,
 		goto clear_reset;
 	}
 
-	/* allocate temporary buffer to store rings in */
-	i = max_t(int, interface->num_tx_queues, interface->num_rx_queues);
-	temp_ring = vmalloc(array_size(i, sizeof(struct fm10k_ring)));
+	context.new_tx_count = new_tx_count;
+	context.new_rx_count = new_rx_count;
+	if (new_tx_count != interface->tx_ring_count)
+		context.tx_queues = interface->num_tx_queues;
+	if (new_rx_count != interface->rx_ring_count)
+		context.rx_queues = interface->num_rx_queues;
+	staged_ring_count = context.tx_queues + context.rx_queues;
 
-	if (!temp_ring) {
+	/* Keep every replacement ring alive until the whole set is ready. */
+	staged_rings = vmalloc(array_size(staged_ring_count,
+					  sizeof(struct fm10k_ring)));
+
+	if (!staged_rings) {
 		err = -ENOMEM;
 		goto clear_reset;
 	}
+	context.staged_tx = staged_rings;
+	context.staged_rx = staged_rings + context.tx_queues;
 
+	macvlan_suspended = !test_bit(__FM10K_DOWN, interface->state);
 	err = fm10k_down(interface);
 	if (err) {
-		vfree(temp_ring);
+		recovery_required = true;
+		vfree(staged_rings);
 		goto clear_reset;
 	}
 
-	/* Setup new Tx resources and free the old Tx resources in that order.
-	 * We can then assign the new resources to the rings via a memcpy.
-	 * The advantage to this approach is that we are guaranteed to still
-	 * have resources even in the case of an allocation failure.
-	 */
-	if (new_tx_count != interface->tx_ring_count) {
-		for (i = 0; i < interface->num_tx_queues; i++) {
-			memcpy(&temp_ring[i], interface->tx_ring[i],
-			       sizeof(struct fm10k_ring));
-
-			temp_ring[i].count = new_tx_count;
-			err = fm10k_setup_tx_resources(&temp_ring[i]);
-			if (err) {
-				while (i) {
-					i--;
-					fm10k_free_tx_resources(&temp_ring[i]);
-				}
-				goto err_setup;
-			}
-		}
-
-		for (i = 0; i < interface->num_tx_queues; i++) {
-			fm10k_free_tx_resources(interface->tx_ring[i]);
-
-			memcpy(interface->tx_ring[i], &temp_ring[i],
-			       sizeof(struct fm10k_ring));
-		}
-
-		interface->tx_ring_count = new_tx_count;
-	}
-
-	/* Repeat the process for the Rx rings if needed */
-	if (new_rx_count != interface->rx_ring_count) {
-		for (i = 0; i < interface->num_rx_queues; i++) {
-			memcpy(&temp_ring[i], interface->rx_ring[i],
-			       sizeof(struct fm10k_ring));
-
-			temp_ring[i].count = new_rx_count;
-			err = fm10k_setup_rx_resources(&temp_ring[i]);
-			if (err) {
-				while (i) {
-					i--;
-					fm10k_free_rx_resources(&temp_ring[i]);
-				}
-				goto err_setup;
-			}
-		}
-
-		for (i = 0; i < interface->num_rx_queues; i++) {
-			fm10k_free_rx_resources(interface->rx_ring[i]);
-
-			memcpy(interface->rx_ring[i], &temp_ring[i],
-			       sizeof(struct fm10k_ring));
-		}
-
-		interface->rx_ring_count = new_rx_count;
-	}
-
-err_setup:
+	err = fm10k_ring_resize_stage_and_commit(&fm10k_ring_resize_ops,
+						 &context, context.tx_queues,
+						 context.rx_queues);
 	up_err = fm10k_up(interface);
-	if (up_err)
+	if (up_err) {
 		err = up_err;
-	vfree(temp_ring);
+		recovery_required = true;
+	}
+	vfree(staged_rings);
 clear_reset:
-	clear_bit(__FM10K_RESETTING, interface->state);
+	fm10k_ring_resize_exit(&fm10k_ring_resize_exit_ops, interface,
+			       macvlan_suspended, recovery_required);
 	return err;
 }
 

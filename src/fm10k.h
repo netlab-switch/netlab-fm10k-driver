@@ -304,7 +304,11 @@ enum fm10k_state_t {
 	__FM10K_UIO_IRQ_DISABLED,
 	__FM10K_LINK_DOWN,
 	__FM10K_UPDATING_STATS,
+	__FM10K_STATS_QUIESCE_FAILED,
 	__FM10K_DMA_QUIESCE_FAILED,
+	__FM10K_MBX_IRQ_REQUESTED,
+	__FM10K_UIO_IRQ_REQUESTED,
+	__FM10K_QV_IRQ_REQUESTED,
 	/* This value must be last and determines the BITMAP size */
 	__FM10K_STATE_SIZE__,
 };
@@ -436,6 +440,18 @@ struct fm10k_intfc {
 	u16 vid;
 };
 
+/*
+ * Once DMA quiesce fails or a CPU stats reader cannot be stopped, ring
+ * descriptors, software buffers and their containing q-vectors remain one
+ * indivisible retained topology.  No normal control path may resize, release
+ * or replace any part of it.
+ */
+static inline bool fm10k_ring_topology_blocked(struct fm10k_intfc *interface)
+{
+	return test_bit(__FM10K_DMA_QUIESCE_FAILED, interface->state) ||
+	       test_bit(__FM10K_STATS_QUIESCE_FAILED, interface->state);
+}
+
 static inline void fm10k_mbx_lock(struct fm10k_intfc *interface)
 {
 	spin_lock(&interface->mbx_lock);
@@ -530,6 +546,7 @@ extern char fm10k_driver_name[];
 extern const char fm10k_driver_version[];
 int fm10k_init_queueing_scheme(struct fm10k_intfc *interface);
 void fm10k_clear_queueing_scheme(struct fm10k_intfc *interface);
+void fm10k_terminal_clear_queueing_scheme(struct fm10k_intfc *interface);
 #ifdef HAVE_NDO_FEATURES_CHECK
 __be16 fm10k_tx_encap_offload(struct sk_buff *skb);
 #endif
@@ -566,9 +583,11 @@ void fm10k_free_rx_resources(struct fm10k_ring *);
 void fm10k_free_tx_resources(struct fm10k_ring *);
 void fm10k_clean_all_rx_rings(struct fm10k_intfc *);
 void fm10k_clean_all_tx_rings(struct fm10k_intfc *);
+void fm10k_terminal_free_ring_resources(struct fm10k_intfc *);
 void fm10k_unmap_and_free_tx_resource(struct fm10k_ring *,
 				      struct fm10k_tx_buffer *);
 void fm10k_restore_rx_state(struct fm10k_intfc *);
+void fm10k_resume_macvlan_task(struct fm10k_intfc *);
 int fm10k_reset_rx_state(struct fm10k_intfc *);
 int fm10k_setup_tc(struct net_device *dev, u8 tc);
 int fm10k_open(struct net_device *netdev);

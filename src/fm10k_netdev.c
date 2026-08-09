@@ -341,6 +341,19 @@ static void fm10k_free_all_rx_resources(struct fm10k_intfc *interface)
 }
 
 /**
+ * fm10k_terminal_free_ring_resources - release retained DMA ring resources
+ * @interface: board private structure
+ *
+ * This helper intentionally bypasses the retained-DMA topology guard.  It is
+ * only valid after the terminal PCI bus-master shutdown and transaction drain.
+ */
+void fm10k_terminal_free_ring_resources(struct fm10k_intfc *interface)
+{
+	fm10k_free_all_tx_resources(interface);
+	fm10k_free_all_rx_resources(interface);
+}
+
+/**
  * fm10k_request_glort_range - Request GLORTs for use in configuring rules
  * @interface: board private structure
  *
@@ -641,7 +654,7 @@ int fm10k_open(struct net_device *netdev)
 	struct fm10k_intfc *interface = netdev_priv(netdev);
 	int err;
 
-	if (test_bit(__FM10K_DMA_QUIESCE_FAILED, interface->state))
+	if (fm10k_ring_topology_blocked(interface))
 		return -EBUSY;
 
 	/* allocate transmit descriptors */
@@ -693,7 +706,7 @@ int fm10k_open(struct net_device *netdev)
 err_set_queues:
 	fm10k_qv_free_irq(interface);
 err_req_irq:
-	if (test_bit(__FM10K_DMA_QUIESCE_FAILED, interface->state))
+	if (fm10k_ring_topology_blocked(interface))
 		goto err_setup_tx;
 	fm10k_free_all_rx_resources(interface);
 err_setup_rx:
@@ -720,14 +733,14 @@ int fm10k_close(struct net_device *netdev)
 	struct fm10k_intfc *interface = netdev_priv(netdev);
 	int err;
 
-	if (test_bit(__FM10K_DMA_QUIESCE_FAILED, interface->state)) {
+	if (fm10k_ring_topology_blocked(interface)) {
 		netdev_err(netdev,
-			   "leaving Tx/Rx resources allocated because DMA did not quiesce\n");
+			   "leaving Tx/Rx resources allocated because an I/O owner did not quiesce\n");
 		return -EBUSY;
 	}
 
 	err = fm10k_down(interface);
-	if (err)
+	if (err == -EBUSY || fm10k_ring_topology_blocked(interface))
 		return err;
 
 	fm10k_qv_free_irq(interface);
@@ -737,7 +750,7 @@ int fm10k_close(struct net_device *netdev)
 	fm10k_free_all_tx_resources(interface);
 	fm10k_free_all_rx_resources(interface);
 
-	return 0;
+	return err;
 }
 
 static netdev_tx_t fm10k_xmit_frame(struct sk_buff *skb, struct net_device *dev)
@@ -831,6 +844,7 @@ static int fm10k_change_mtu(struct net_device *dev, int new_mtu)
 /**
  * fm10k_tx_timeout - Respond to a Tx Hang
  * @netdev: network interface device structure
+ * @txqueue: queue reported by kernels with per-queue watchdog callbacks
  **/
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(5,6,0)) || \
     (RHEL_RELEASE_CODE && (RHEL_RELEASE_CODE >= RHEL_RELEASE_VERSION(8,8)))
@@ -1633,6 +1647,9 @@ int fm10k_setup_tc(struct net_device *dev, u8 tc)
 {
 	struct fm10k_intfc *interface = netdev_priv(dev);
 	int err;
+
+	if (fm10k_ring_topology_blocked(interface))
+		return -EBUSY;
 
 	/* Currently only the PF supports priority classes */
 	if (tc && (interface->hw.mac.type != fm10k_mac_pf))

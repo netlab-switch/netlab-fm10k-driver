@@ -5,6 +5,7 @@
 #include <linux/interrupt.h>
 
 #include "fm10k.h"
+#include "fm10k_transaction.h"
 
 static const struct fm10k_info *fm10k_info_tbl[] = {
 	[fm10k_device_pf] = &fm10k_pf_info,
@@ -135,7 +136,7 @@ static void fm10k_stop_macvlan_task(struct fm10k_intfc *interface)
  * Clear the __FM10K_MACVLAN_DISABLE bit and, if a request occurred, schedule
  * the MAC/VLAN work monitor.
  */
-static void fm10k_resume_macvlan_task(struct fm10k_intfc *interface)
+void fm10k_resume_macvlan_task(struct fm10k_intfc *interface)
 {
 	/* Re-enable the MAC/VLAN work item */
 	clear_bit(__FM10K_MACVLAN_DISABLE, interface->state);
@@ -225,9 +226,9 @@ static bool fm10k_prepare_for_reset(struct fm10k_intfc *interface)
 
 	WARN_ON(in_interrupt());
 
-	if (test_bit(__FM10K_DMA_QUIESCE_FAILED, interface->state)) {
+	if (fm10k_ring_topology_blocked(interface)) {
 		netdev_err(netdev,
-			   "reset deferred because DMA did not quiesce\n");
+			   "reset deferred because an I/O owner did not quiesce\n");
 		return false;
 	}
 
@@ -430,26 +431,35 @@ static void fm10k_reset_subtask(struct fm10k_intfc *interface)
 {
 	int err;
 
-	if (!test_and_clear_bit(FM10K_FLAG_RESET_REQUESTED,
-				interface->flags))
+	/*
+	 * RESET_REQUESTED is an intent, not ownership.  Do not consume it until
+	 * fm10k_prepare_for_reset() has acquired RESETTING and stopped every
+	 * competing owner.  Otherwise a ring resize, suspend or detach owner can
+	 * make this worker silently drop the only recovery request.
+	 */
+	if (!test_bit(FM10K_FLAG_RESET_REQUESTED, interface->flags))
 		return;
 
-	/* If another thread has already prepared to reset the device, we
-	 * should not attempt to handle a reset here, since we'd race with
-	 * that thread. This may happen if we suspend the device or if the
-	 * PCIe link is lost. In this case, we'll just ignore the RESET
-	 * request, as it will (eventually) be taken care of when the thread
-	 * which actually started the reset is finished.
-	 */
-	if (!fm10k_prepare_for_reset(interface))
+	/* A retained DMA/stats topology needs its owning barrier to resolve. */
+	if (fm10k_ring_topology_blocked(interface))
 		return;
+
+	if (!fm10k_prepare_for_reset(interface)) {
+		/* The current RESETTING owner will release; retry afterwards. */
+		fm10k_service_event_schedule(interface);
+		return;
+	}
+
+	test_and_clear_bit(FM10K_FLAG_RESET_REQUESTED, interface->flags);
 
 	netdev_err(interface->netdev, "Reset interface\n");
 
 	err = fm10k_handle_reset(interface);
-	if (err)
+	if (err) {
 		dev_err(&interface->pdev->dev,
 			"fm10k_handle_reset failed: %d\n", err);
+		set_bit(FM10K_FLAG_RESET_REQUESTED, interface->flags);
+	}
 }
 
 /**
@@ -669,7 +679,34 @@ void fm10k_update_stats(struct fm10k_intfc *interface)
 	/* Update VF statistics */
 	fm10k_iov_update_stats(interface);
 
+	/*
+	 * A shutdown waiter that timed out retained the complete queue
+	 * topology.  Transfer the already-held UPDATING_STATS bit to shutdown
+	 * instead of opening a window in which a second reader can acquire it.
+	 */
+	if (test_and_clear_bit(__FM10K_STATS_QUIESCE_FAILED,
+				   interface->state)) {
+		set_bit(FM10K_FLAG_RESET_REQUESTED, interface->flags);
+		fm10k_service_event_schedule(interface);
+		return;
+	}
+
 	clear_bit(__FM10K_UPDATING_STATS, interface->state);
+	smp_mb__after_atomic();
+
+	/* Close the race where shutdown marks failure as this owner exits. */
+	if (test_and_clear_bit(__FM10K_STATS_QUIESCE_FAILED,
+				   interface->state)) {
+		if (!test_and_set_bit(__FM10K_UPDATING_STATS,
+				      interface->state)) {
+			set_bit(FM10K_FLAG_RESET_REQUESTED, interface->flags);
+			fm10k_service_event_schedule(interface);
+			return;
+		}
+
+		/* A newer stats owner must perform the eventual handoff. */
+		set_bit(__FM10K_STATS_QUIESCE_FAILED, interface->state);
+	}
 }
 
 /**
@@ -1285,8 +1322,75 @@ static bool fm10k_wait_dma_quiesced(struct fm10k_intfc *interface,
 	return false;
 }
 
+static bool fm10k_pci_master_barrier(struct fm10k_intfc *interface,
+				     const char *context, bool allow_flr)
+{
+	struct pci_dev *pdev = interface->pdev;
+	struct fm10k_hw *hw = &interface->hw;
+	u16 command = 0xffff;
+	int err;
+
+	if (FM10K_REMOVED(hw->hw_addr))
+		return true;
+
+	/* Stop new transactions and verify the posted config-space write. */
+	pci_clear_master(pdev);
+	err = pci_read_config_word(pdev, PCI_COMMAND, &command);
+	if (!err && command == 0xffff)
+		return true; /* surprise removal */
+	if (err) {
+		dev_err(&pdev->dev,
+			"%s: cannot verify PCI bus-master shutdown: %d\n",
+			context, err);
+		return false;
+	}
+	if (command & PCI_COMMAND_MASTER) {
+		dev_err(&pdev->dev,
+			"%s: PCI bus mastering remained enabled\n", context);
+		return false;
+	}
+
+	if (pci_wait_for_pending_transaction(pdev))
+		return true;
+
+	dev_err(&pdev->dev,
+		"%s: timed out draining pending PCIe transactions\n", context);
+	if (!allow_flr)
+		return false;
+
+	/* A successful FLR is the final terminal proof that DMA is stopped. */
+	err = pci_reset_function(pdev);
+	if (err) {
+		dev_err(&pdev->dev, "%s: PCI function reset failed: %d\n",
+			context, err);
+		return false;
+	}
+
+	pci_clear_master(pdev);
+	command = 0xffff;
+	err = pci_read_config_word(pdev, PCI_COMMAND, &command);
+	if (!err && command == 0xffff)
+		return true;
+	if (err || (command & PCI_COMMAND_MASTER)) {
+		dev_err(&pdev->dev,
+			"%s: FLR did not prove PCI bus-master shutdown\n",
+			context);
+		return false;
+	}
+
+	if (!pci_wait_for_pending_transaction(pdev)) {
+		dev_err(&pdev->dev,
+			"%s: PCIe requests remained pending after FLR\n",
+			context);
+		return false;
+	}
+
+	return true;
+}
+
 static bool fm10k_quiesce_dma_before_release(struct fm10k_intfc *interface,
-					     const char *context)
+					     const char *context,
+					     bool stop_hw_failed)
 {
 	struct fm10k_hw *hw = &interface->hw;
 	int err;
@@ -1294,15 +1398,24 @@ static bool fm10k_quiesce_dma_before_release(struct fm10k_intfc *interface,
 	if (FM10K_REMOVED(hw->hw_addr))
 		return true;
 
+	/*
+	 * stop_hw() failure invalidates a momentary DMA_CTRL ACTIVE=0 sample.
+	 * Require the stronger bus-master-stop plus pending-transaction barrier.
+	 */
+	if (stop_hw_failed) {
+		netdev_err(interface->netdev,
+			   "%s: stop_hw failed; forcing PCI DMA barrier\n",
+			   context);
+		return fm10k_pci_master_barrier(interface, context, false);
+	}
+
 	if (fm10k_wait_dma_quiesced(interface, context))
 		return true;
 
 	netdev_err(interface->netdev,
 		   "%s: clearing PCI bus mastering before DMA release\n",
 		   context);
-	pci_clear_master(interface->pdev);
-
-	if (fm10k_wait_dma_quiesced(interface, context))
+	if (fm10k_pci_master_barrier(interface, context, false))
 		return true;
 
 	netdev_err(interface->netdev,
@@ -1563,8 +1676,12 @@ void fm10k_mbx_free_irq(struct fm10k_intfc *interface)
 	struct msix_entry *entry;
 	int itr_reg;
 
-	/* no mailbox IRQ to free if MSI-X is not enabled */
-	if (!interface->msix_entries)
+	if (!test_and_clear_bit(__FM10K_MBX_IRQ_REQUESTED,
+				interface->state))
+		return;
+
+	/* Ownership cannot outlive the MSI-X table. */
+	if (WARN_ON(!READ_ONCE(interface->msix_entries)))
 		return;
 
 	entry = &interface->msix_entries[FM10K_MBX_VECTOR];
@@ -1832,6 +1949,9 @@ int fm10k_mbx_request_irq(struct fm10k_intfc *interface)
 	struct fm10k_hw *hw = &interface->hw;
 	int err;
 
+	if (test_bit(__FM10K_MBX_IRQ_REQUESTED, interface->state))
+		return -EBUSY;
+
 	/* enable Mailbox cause */
 	if (hw->mac.type == fm10k_mac_pf)
 		err = fm10k_mbx_request_irq_pf(interface);
@@ -1839,6 +1959,8 @@ int fm10k_mbx_request_irq(struct fm10k_intfc *interface)
 		err = fm10k_mbx_request_irq_vf(interface);
 	if (err)
 		return err;
+
+	set_bit(__FM10K_MBX_IRQ_REQUESTED, interface->state);
 
 	/* connect mailbox */
 	err = hw->mbx.ops.connect(hw, &hw->mbx);
@@ -1861,6 +1983,9 @@ void fm10k_qv_free_irq(struct fm10k_intfc *interface)
 	int vector = interface->num_q_vectors;
 	struct fm10k_hw *hw = &interface->hw;
 	struct msix_entry *entry;
+
+	if (!test_and_clear_bit(__FM10K_QV_IRQ_REQUESTED, interface->state))
+		return;
 
 	entry = &interface->msix_entries[NON_Q_VECTORS(hw) + vector];
 
@@ -1900,6 +2025,9 @@ int fm10k_qv_request_irq(struct fm10k_intfc *interface)
 	struct msix_entry *entry;
 	unsigned int ri = 0, ti = 0;
 	int vector, err;
+
+	if (test_bit(__FM10K_QV_IRQ_REQUESTED, interface->state))
+		return -EBUSY;
 
 	entry = &interface->msix_entries[NON_Q_VECTORS(hw)];
 
@@ -1948,6 +2076,8 @@ int fm10k_qv_request_irq(struct fm10k_intfc *interface)
 		entry++;
 	}
 
+	set_bit(__FM10K_QV_IRQ_REQUESTED, interface->state);
+
 	return 0;
 
 err_out:
@@ -1976,6 +2106,62 @@ err_out:
 	return err;
 }
 
+static void fm10k_terminal_free_qv_irq(void *context)
+{
+	fm10k_qv_free_irq(context);
+}
+
+static int fm10k_terminal_stop_dma(void *context)
+{
+	struct fm10k_intfc *interface = context;
+	struct fm10k_hw *hw = &interface->hw;
+	int err;
+
+	/* A timed-out CPU stats reader is also a terminal topology owner. */
+	if (test_bit(__FM10K_STATS_QUIESCE_FAILED, interface->state)) {
+		dev_err(&interface->pdev->dev,
+			"terminal stats barrier still owns queue topology\n");
+		return -EBUSY;
+	}
+
+	if (FM10K_REMOVED(hw->hw_addr))
+		return 0;
+
+	err = hw->mac.ops.stop_hw(hw);
+	if (err)
+		dev_err(&interface->pdev->dev,
+			"terminal stop_hw failed: %d; forcing PCI barrier\n",
+			err);
+
+	/*
+	 * Even a successful device stop is followed by the PCI pending-request
+	 * barrier.  A successful FLR or surprise removal are the only alternate
+	 * terminal proofs; a transient DMA_CTRL ACTIVE=0 sample is insufficient.
+	 */
+	if (fm10k_pci_master_barrier(interface, "terminal removal", true))
+		return 0;
+
+	set_bit(__FM10K_DMA_QUIESCE_FAILED, interface->state);
+	return -EBUSY;
+}
+
+static void fm10k_terminal_free_rings(void *context)
+{
+	fm10k_terminal_free_ring_resources(context);
+}
+
+static void fm10k_terminal_free_topology(void *context)
+{
+	fm10k_terminal_clear_queueing_scheme(context);
+}
+
+static const struct fm10k_terminal_release_ops fm10k_terminal_release_ops = {
+	.free_qv_irq = fm10k_terminal_free_qv_irq,
+	.stop_dma = fm10k_terminal_stop_dma,
+	.free_ring_resources = fm10k_terminal_free_rings,
+	.free_queue_topology = fm10k_terminal_free_topology,
+};
+
 int fm10k_up(struct fm10k_intfc *interface)
 {
 	struct fm10k_hw *hw = &interface->hw;
@@ -1986,6 +2172,16 @@ int fm10k_up(struct fm10k_intfc *interface)
 	err = hw->mac.ops.start_hw(hw);
 	if (err) {
 		netdev_err(interface->netdev, "start_hw failed: %d\n", err);
+		fm10k_mask_q_vectors(interface);
+		stop_err = hw->mac.ops.stop_hw(hw);
+		if (!fm10k_quiesce_dma_before_release(interface,
+						      "start_hw error",
+						      stop_err != 0)) {
+			set_bit(__FM10K_DMA_QUIESCE_FAILED,
+				interface->state);
+		}
+		set_bit(FM10K_FLAG_RESET_REQUESTED, interface->flags);
+		fm10k_service_event_schedule(interface);
 		return err;
 	}
 
@@ -2005,7 +2201,8 @@ int fm10k_up(struct fm10k_intfc *interface)
 				   stop_err);
 
 		if (!fm10k_quiesce_dma_before_release(interface,
-						      "Rx configuration error")) {
+						      "Rx configuration error",
+						      stop_err != 0)) {
 			set_bit(__FM10K_DMA_QUIESCE_FAILED, interface->state);
 			set_bit(FM10K_FLAG_RESET_REQUESTED, interface->flags);
 			fm10k_service_event_schedule(interface);
@@ -2062,12 +2259,14 @@ int fm10k_down(struct fm10k_intfc *interface)
 {
 	struct net_device *netdev = interface->netdev;
 	struct fm10k_hw *hw = &interface->hw;
-	int err, i = 0, count = 0;
+	int err, rx_state_err = 0, i = 0, count = 0;
 	u32 stats_waits = 0;
+	bool stats_quiesce_failed = false;
 
 	/* signal that we are down to the interrupt handler and service task */
 	if (test_and_set_bit(__FM10K_DOWN, interface->state))
-		return 0;
+		return fm10k_ring_topology_blocked(interface) ?
+		       -EBUSY : 0;
 
 	fm10k_mask_q_vectors(interface);
 
@@ -2081,11 +2280,15 @@ int fm10k_down(struct fm10k_intfc *interface)
 	fm10k_stop_macvlan_task(interface);
 
 	/* reset Rx filters */
-	err = fm10k_reset_rx_state(interface);
-	if (err) {
+	rx_state_err = fm10k_reset_rx_state(interface);
+	if (rx_state_err) {
 		set_bit(FM10K_FLAG_RESET_REQUESTED, interface->flags);
 		fm10k_service_event_schedule(interface);
-		return err;
+		/*
+		 * The interface is already marked DOWN.  Continue through NAPI,
+		 * hardware-stop and DMA-quiesce before returning the filter error;
+		 * otherwise a later close observes DOWN and can free live rings.
+		 */
 	}
 
 	/* disable polling routines */
@@ -2099,7 +2302,21 @@ int fm10k_down(struct fm10k_intfc *interface)
 	while (test_and_set_bit(__FM10K_UPDATING_STATS, interface->state)) {
 		if (++stats_waits >= FM10K_STATS_QUIESCE_RETRIES) {
 			netdev_err(netdev,
-				   "stats update did not quiesce during shutdown; forcing shutdown forward\n");
+				   "stats update did not quiesce during shutdown; retaining queue topology\n");
+			set_bit(__FM10K_STATS_QUIESCE_FAILED,
+				interface->state);
+			set_bit(FM10K_FLAG_RESET_REQUESTED,
+				interface->flags);
+			smp_mb__after_atomic();
+
+			/* The reader may have exited at the timeout boundary. */
+			if (!test_and_set_bit(__FM10K_UPDATING_STATS,
+					      interface->state)) {
+				clear_bit(__FM10K_STATS_QUIESCE_FAILED,
+					  interface->state);
+				break;
+			}
+			stats_quiesce_failed = true;
 			break;
 		}
 		usleep_range(1000, 2000);
@@ -2154,18 +2371,23 @@ skip_tx_dma_drain:
 		fm10k_service_event_schedule(interface);
 	}
 
-	if (!fm10k_quiesce_dma_before_release(interface, "shutdown")) {
+	if (!fm10k_quiesce_dma_before_release(interface, "shutdown",
+					      err != 0)) {
 		set_bit(__FM10K_DMA_QUIESCE_FAILED, interface->state);
 		set_bit(FM10K_FLAG_RESET_REQUESTED, interface->flags);
 		fm10k_service_event_schedule(interface);
 		return -EBUSY;
 	}
 
+	/* A concurrent stats reader still owns raw ring pointers. */
+	if (stats_quiesce_failed)
+		return -EBUSY;
+
 	/* free any buffers still on the rings */
 	fm10k_clean_all_tx_rings(interface);
 	fm10k_clean_all_rx_rings(interface);
 
-	return 0;
+	return rx_state_err;
 }
 
 /**
@@ -2405,7 +2627,7 @@ static int fm10k_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 
 	err = fm10k_init_queueing_scheme(interface);
 	if (err)
-		goto err_sw_init;
+		goto err_debugfs;
 
 	/* the mbx interrupt might attempt to schedule the service task, so we
 	 * must ensure it is disabled since we haven't yet requested the timer
@@ -2468,6 +2690,8 @@ err_register:
 	fm10k_mbx_free_irq(interface);
 err_mbx_interrupt:
 	fm10k_clear_queueing_scheme(interface);
+err_debugfs:
+	fm10k_dbg_intfc_exit(interface);
 err_sw_init:
 	if (interface->sw_addr)
 		iounmap(interface->sw_addr);
@@ -2499,6 +2723,7 @@ static void fm10k_remove(struct pci_dev *pdev)
 {
 	struct fm10k_intfc *interface = pci_get_drvdata(pdev);
 	struct net_device *netdev = interface->netdev;
+	int err;
 
 	del_timer_sync(&interface->service_timer);
 
@@ -2521,11 +2746,27 @@ static void fm10k_remove(struct pci_dev *pdev)
 	/* disable mailbox interrupt */
 	fm10k_mbx_free_irq(interface);
 
-	/* free interrupts */
-	fm10k_clear_queueing_scheme(interface);
-
-	/* remove any debugfs interfaces */
+	/* Stop new descriptor snapshots before terminal topology ownership. */
 	fm10k_dbg_intfc_exit(interface);
+
+	/*
+	 * The terminal boundary is the only path allowed to release a topology
+	 * retained after DMA quiesce failed.  It also handles the ordinary close
+	 * path idempotently.
+	 */
+	err = fm10k_terminal_release(&fm10k_terminal_release_ops, interface);
+	if (err) {
+		/*
+		 * Removal cannot report failure to the PCI core.  Leaking the
+		 * detached software object and DMA allocations is deliberate: it
+		 * prevents a device whose stop could not be proved from DMAing into
+		 * freed memory.
+		 */
+		dev_crit(&pdev->dev,
+			 "terminal DMA barrier failed; retaining all device memory\n");
+		pci_disable_pcie_error_reporting(pdev);
+		return;
+	}
 
 	if (interface->sw_addr)
 		iounmap(interface->sw_addr);
