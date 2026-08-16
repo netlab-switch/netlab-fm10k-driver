@@ -1196,6 +1196,17 @@ static void fm10k_tx_map(struct fm10k_ring *tx_ring,
 	/* write last descriptor with LAST bit set */
 	flags |= FM10K_TXD_FLAG_LAST;
 
+	/*
+	 * The IES management path commonly emits fewer than one write-back FIFO
+	 * of control frames and may have no receive traffic to drive NAPI.  Do
+	 * not leave those completed buffers waiting indefinitely for the next
+	 * cache-line boundary: request write-back and an interrupt on the final
+	 * descriptor of every IES frame.  Ordinary data traffic keeps the
+	 * cache-line batching performed by fm10k_tx_desc_push().
+	 */
+	if (skb->protocol == htons(ETH_P_IES))
+		flags |= FM10K_TXD_FLAG_RS | FM10K_TXD_FLAG_INT;
+
 	if (fm10k_tx_desc_push(tx_ring, tx_desc, i++, dma, size, flags))
 		i = 0;
 

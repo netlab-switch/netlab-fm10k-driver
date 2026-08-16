@@ -99,6 +99,10 @@ def main() -> int:
         main_source, "netdev_tx_t fm10k_xmit_frame_ring(",
         "static u64 fm10k_get_tx_completed(",
     )
+    tx_map = function_body(
+        main_source, "static void fm10k_tx_map(",
+        "netdev_tx_t fm10k_xmit_frame_ring(",
+    )
     # Keep these cross-subsystem lifetime contracts close to the crash-path
     # ordering checks above; they intentionally validate ownership, not style.
     pci_barrier = function_body(
@@ -391,6 +395,20 @@ def main() -> int:
         and "pskb_may_pull(skb, sizeof(struct fm10k_ies))" in xmit_ring
         and xmit_ring.find("pskb_may_pull(skb, sizeof(struct fm10k_ies))")
         < xmit_ring.find("fm10k_tx_map(tx_ring, first)"),
+    )
+    ies_last = tx_map.find("flags |= FM10K_TXD_FLAG_LAST;")
+    ies_completion = tx_map.find(
+        "flags |= FM10K_TXD_FLAG_RS | FM10K_TXD_FLAG_INT;", ies_last
+    )
+    final_push = tx_map.find("fm10k_tx_desc_push(tx_ring, tx_desc, i++", ies_last)
+    failed += check(
+        "low-volume IES Tx requests completion on its terminal descriptor",
+        0 <= ies_last < ies_completion < final_push
+        and "if (skb->protocol == htons(ETH_P_IES))" in
+        tx_map[ies_last:ies_completion]
+        and tx_map.count(
+            "flags |= FM10K_TXD_FLAG_RS | FM10K_TXD_FLAG_INT;"
+        ) == 1,
     )
     iov_get = function_body(
         iov_source, "struct fm10k_iov_data *fm10k_iov_data_get(",
