@@ -3,7 +3,7 @@ README for Intel(R) Ethernet Switch Host Interface Driver
 
 ===============================================================================
 
-EL9 port update: August 15, 2026
+EL9 port update: August 16, 2026
 
 ===============================================================================
 
@@ -43,7 +43,7 @@ Current EL9 Port Target
 - Target OS family: AlmaLinux 9.8 / RHEL 9.8 compatible kernel ABI
 - API reference: the in-tree fm10k driver from
   kernel-5.14.0-687.38.1.el9_8.src.rpm
-- Installed module srcversion: D4C24BA5F020A156834A772
+- Installed module srcversion: 70ADB30409139B4146DC1E4
 - Status: candidate installed in the target kernel's `updates/` tree, included
   in initramfs, reboot-loaded, and device-local hardware qualification passed
 
@@ -51,7 +51,7 @@ EL9 Port Evidence
 -----------------
 - `make -C src checkwarnings` completes against the exact target headers.
 - `make -C tests check` passes the transaction fault-injection test and all
-  29 source safety contracts plus 10 hardware-harness unit tests.
+  30 source safety contracts plus 10 hardware-harness unit tests.
 - `make -C src sparse` checks every translation unit. Its only diagnostic is
   the reviewed conditional-context warning around the balanced
   `spin_trylock()` path in `fm10k_msix_mbx_pf()`.
@@ -64,17 +64,21 @@ EL9 Port Evidence
 - The EL9 port follows the distribution fm10k implementation for the modern
   timer, ethtool, UDP tunnel, and u64 statistics APIs. NetLab-specific ring
   transactions and failure ordering remain guarded by the existing tests.
-- The reboot-loaded module and worktree candidate have identical srcversion
-  and SHA-256. Both Intel `8086:15a4` PFs (`0000:6f:00.0`/`ens11` and
+- The reboot-loaded module, initramfs member, installed module, and worktree
+  candidate have identical srcversion, build ID, and SHA-256. Both Intel
+  `8086:15a4` PFs (`0000:6f:00.0`/`ens11` and
   `0000:70:00.0`/`ens13`) bind to `0.27.1-netlab`. Hardware grants BAR4 UIO
   access only to `0000:70:00.0`, which exposes one 64 MiB `fm10k` UIO map.
-- A 100-iteration topology run passed channel, ring, link, debugfs, and UIO
-  IRQ-control stress on both PFs. The concurrent debugfs reader completed
-  3,258 snapshots and the test-window kernel journal had no new entries.
-- The full hardware gate also completed three fail-closed SR-IOV allocation
-  rounds on both PFs. This switch has not yet assigned a valid GLORT to either
-  PF, so positive VF creation is unavailable; every rejected allocation left
-  zero VFs, no `virtfn` links, a bound driver, and working ethtool state.
+- A cold boot loaded the exact candidate. The device-local identity,
+  ethtool, and debugfs gate passed on both PFs with no new kernel messages.
+- Low-rate IES control traffic completed on the management PEP with terminal
+  descriptors carrying `FTAG|RS|INT|LAST|DONE`; `tx_packets` advanced while a
+  60-second observation window retained `tx_hang_count=0` and emitted no
+  NETDEV watchdog or interface reset.
+- NetLab NG does not use SR-IOV. Both PFs must retain `sriov_numvfs=0`; VF
+  lifecycle and VF data-plane behavior are outside the supported release
+  surface. The retained upstream code is defensive driver baggage, not a
+  Switch OS capability promise.
 
 Hardware-Discovered Stability Fixes
 -----------------------------------
@@ -94,9 +98,9 @@ harness refuses implicit device discovery, non-FM10K PCI IDs, and configured
 interfaces unless an operator explicitly overrides the last check. It never
 installs, unloads, or replaces a kernel module. Mutating tests restore the
 original PF link, MTU, ring, channel, and SR-IOV state on exit. Qualification
-must still cover switch-manager GLORT provisioning, positive PF/VF lifecycle,
-data-plane replay, and the long traffic soak before this branch becomes a new
-frozen baseline.
+must cover the management-PEP IES path, switch-manager GLORT provisioning for
+the PFs, data-plane replay, and the long traffic soak before this branch
+becomes a production traffic baseline. VF creation is intentionally excluded.
 
 
 Test Matrix
@@ -117,7 +121,7 @@ Hardware tests always require an explicit whitespace-separated list of PCI
 BDFs. `hardware-preflight` is read-only and can run against the distribution
 driver. `hardware-smoke` is also read-only, but requires the running module's
 version and srcversion to exactly match `src/fm10k.ko`; it then verifies
-ethtool, debugfs, SR-IOV capability, and UIO on every PF whose hardware sets
+ethtool, debugfs, SR-IOV-disabled state, and UIO on every PF whose hardware sets
 `FM10K_CTRL_BAR4_ALLOWED`:
 
     make -C tests hardware-preflight \
@@ -136,11 +140,10 @@ another driver's `netdev_priv` state are outside the supported test workflow.
 
 The stress gate holds debugfs descriptor snapshots open while changing channel
 and ring topology, concurrently reads descriptors, toggles UIO interrupt
-control, and flaps each PF. The full gate also repeats SR-IOV VF creation and
-destruction. If the switch manager has not assigned a valid PF GLORT, it tests
-and reports the rejected allocation cleanup path instead of claiming a
-positive VF lifecycle. Both scan the test-window kernel journal for crash
-signatures:
+control, and flaps each PF. The upstream `--sriov` harness mode remains useful
+for driver-development fault isolation, but it is not part of the NetLab NG
+release gate and must not be used to claim a supported VF surface. Both normal
+hardware modes scan the test-window kernel journal for crash signatures:
 
     make -C tests hardware-stress \
         DEVICES="0000:6f:00.0 0000:70:00.0" ITERATIONS=10
