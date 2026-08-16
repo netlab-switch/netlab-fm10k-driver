@@ -155,9 +155,18 @@ static int fm10k_dbg_desc_open(struct inode *inode, struct file *filep)
 	size_t desc_size;
 	int err;
 
+	/*
+	 * Ring descriptors are allocated, replaced and freed under RTNL.  A
+	 * debugfs open is already pinned by the debugfs open proxy, while queue
+	 * teardown can hold RTNL and wait in debugfs_remove().  Never wait for
+	 * RTNL from that pinned open or the two paths deadlock.  Failing the open
+	 * with -EAGAIN lets the proxy drop its pin so teardown can finish.
+	 */
+	if (!rtnl_trylock())
+		return -EAGAIN;
 	err = debugfs_file_get(filep->f_path.dentry);
 	if (err)
-		return err;
+		goto unlock_rtnl;
 	desc_file = inode->i_private;
 
 	mutex_lock(&fm10k_dbg_desc_lock);
@@ -165,7 +174,8 @@ static int fm10k_dbg_desc_open(struct inode *inode, struct file *filep)
 	if (!ring) {
 		mutex_unlock(&fm10k_dbg_desc_lock);
 		debugfs_file_put(filep->f_path.dentry);
-		return -ENODEV;
+		err = -ENODEV;
+		goto unlock_rtnl;
 	}
 
 	desc_size = desc_file->type == FM10K_DBG_TX_DESC ?
@@ -175,14 +185,16 @@ static int fm10k_dbg_desc_open(struct inode *inode, struct file *filep)
 	    desc_bytes > SIZE_MAX - sizeof(*snapshot)) {
 		mutex_unlock(&fm10k_dbg_desc_lock);
 		debugfs_file_put(filep->f_path.dentry);
-		return -EOVERFLOW;
+		err = -EOVERFLOW;
+		goto unlock_rtnl;
 	}
 
 	snapshot = vzalloc(sizeof(*snapshot) + desc_bytes);
 	if (!snapshot) {
 		mutex_unlock(&fm10k_dbg_desc_lock);
 		debugfs_file_put(filep->f_path.dentry);
-		return -ENOMEM;
+		err = -ENOMEM;
+		goto unlock_rtnl;
 	}
 
 	snapshot->count = ring->count;
@@ -194,6 +206,7 @@ static int fm10k_dbg_desc_open(struct inode *inode, struct file *filep)
 	}
 	mutex_unlock(&fm10k_dbg_desc_lock);
 	debugfs_file_put(filep->f_path.dentry);
+	rtnl_unlock();
 
 	if (snapshot->type == FM10K_DBG_TX_DESC)
 		desc_seq_ops = &fm10k_dbg_tx_desc_seq_ops;
@@ -209,6 +222,10 @@ static int fm10k_dbg_desc_open(struct inode *inode, struct file *filep)
 	((struct seq_file *)filep->private_data)->private = snapshot;
 
 	return 0;
+
+unlock_rtnl:
+	rtnl_unlock();
+	return err;
 }
 
 static int fm10k_dbg_desc_release(struct inode *inode, struct file *filep)
@@ -307,7 +324,7 @@ void fm10k_dbg_q_vector_init(struct fm10k_q_vector *q_vector)
 }
 
 /**
- * fm10k_dbg_free_q_vector_dir - setup debugfs for the q_vectors
+ * fm10k_dbg_q_vector_exit - remove debugfs for a queue vector
  * @q_vector: q_vector to allocate directories for
  **/
 void fm10k_dbg_q_vector_exit(struct fm10k_q_vector *q_vector)

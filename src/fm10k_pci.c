@@ -202,8 +202,8 @@ static void fm10k_start_service_event(struct fm10k_intfc *interface)
  **/
 static void fm10k_service_timer(struct timer_list *t)
 {
-	struct fm10k_intfc *interface = from_timer(interface, t,
-						   service_timer);
+	struct fm10k_intfc *interface = timer_container_of(interface, t,
+							   service_timer);
 
 	/* Reset the timer */
 	mod_timer(&interface->service_timer, (HZ * 2) + jiffies);
@@ -348,11 +348,16 @@ static int fm10k_handle_reset(struct fm10k_intfc *interface)
 #endif
 	}
 
+	err = fm10k_iov_resume(interface->pdev);
+	if (err) {
+		dev_err(&interface->pdev->dev,
+			"SR-IOV resume failed after reset: %d\n", err);
+		goto err_open;
+	}
+
 	err = netif_running(netdev) ? fm10k_open(netdev) : 0;
 	if (err)
 		goto err_open;
-
-	fm10k_iov_resume(interface->pdev);
 
 	rtnl_unlock();
 
@@ -858,8 +863,10 @@ static void fm10k_macvlan_task(struct work_struct *work)
 		item = list_first_entry_or_null(requests,
 						struct fm10k_macvlan_request,
 						list);
-		if (item)
+		if (item) {
 			list_del_init(&item->list);
+			interface->macvlan_requests_pending--;
+		}
 
 		spin_unlock_irqrestore(&interface->macvlan_lock, flags);
 
@@ -881,8 +888,14 @@ static void fm10k_macvlan_task(struct work_struct *work)
 
 			/* Put the request back on the list */
 			spin_lock_irqsave(&interface->macvlan_lock, flags);
-			list_add(&item->list, requests);
+			if (interface->macvlan_requests_pending <
+			    FM10K_MACVLAN_QUEUE_MAX) {
+				list_add(&item->list, requests);
+				interface->macvlan_requests_pending++;
+				item = NULL;
+			}
 			spin_unlock_irqrestore(&interface->macvlan_lock, flags);
+			kfree(item);
 			break;
 		}
 
@@ -1471,8 +1484,10 @@ static void fm10k_handle_fault(struct fm10k_intfc *interface, int type,
 {
 	struct pci_dev *pdev = interface->pdev;
 	struct fm10k_hw *hw = &interface->hw;
-	struct fm10k_iov_data *iov_data = interface->iov_data;
+	struct fm10k_iov_data *iov_data;
 	char *error;
+
+	iov_data = fm10k_iov_data_get(interface);
 
 	switch (type) {
 	case FM10K_PCA_FAULT:
@@ -1535,7 +1550,7 @@ static void fm10k_handle_fault(struct fm10k_intfc *interface, int type,
 	 * case, the system administrator will need to step in and manually
 	 * remove or disable the VF in question.
 	 */
-	if (fault->func && iov_data) {
+	if (fault->func && iov_data && fault->func <= iov_data->num_vfs) {
 		int vf = fault->func - 1;
 		struct fm10k_vf_info *vf_info = &iov_data->vf_info[vf];
 
@@ -1549,6 +1564,8 @@ static void fm10k_handle_fault(struct fm10k_intfc *interface, int type,
 		/* reset_resources will disconnect from the mbx  */
 		vf_info->mbx.ops.connect(hw, &vf_info->mbx);
 	}
+
+	fm10k_iov_data_put(iov_data);
 }
 
 static void fm10k_report_fault(struct fm10k_intfc *interface, u32 eicr)
@@ -2517,8 +2534,8 @@ static int fm10k_sw_init(struct fm10k_intfc *interface,
 	interface->rx_itr = FM10K_ITR_ADAPTIVE | FM10K_RX_ITR_DEFAULT;
 
 	/* initialize udp port lists */
-	INIT_LIST_HEAD(&interface->vxlan_port);
-	INIT_LIST_HEAD(&interface->geneve_port);
+	interface->vxlan_port = 0;
+	interface->geneve_port = 0;
 
 	/* Initialize the MAC/VLAN queue */
 	INIT_LIST_HEAD(&interface->macvlan_requests);
@@ -2587,8 +2604,6 @@ static int fm10k_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 			"pci_request_selected_regions failed: %d\n", err);
 		goto err_pci_reg;
 	}
-
-	pci_enable_pcie_error_reporting(pdev);
 
 	pci_set_master(pdev);
 	pci_save_state(pdev);
@@ -2730,8 +2745,8 @@ static void fm10k_remove(struct pci_dev *pdev)
 	fm10k_stop_service_event(interface);
 	fm10k_stop_macvlan_task(interface);
 
-	/* Remove all pending MAC/VLAN requests */
-	fm10k_clear_macvlan_queue(interface, interface->glort, true);
+	/* Remove the current generation before unregistering child netdevices. */
+	fm10k_clear_all_macvlan_queue(interface);
 
 	/* free netdev, this may bounce the interrupts due to setup_tc */
 	if (netdev->reg_state == NETREG_REGISTERED)
@@ -2739,6 +2754,9 @@ static void fm10k_remove(struct pci_dev *pdev)
 
 	/* release VFs */
 	fm10k_iov_disable(pdev);
+
+	/* unregister/IOV teardown may have queued final station removals */
+	fm10k_clear_all_macvlan_queue(interface);
 
 	/* disable UIO interface */
 	fm10k_uio_remove(interface);
@@ -2764,7 +2782,6 @@ static void fm10k_remove(struct pci_dev *pdev)
 		 */
 		dev_crit(&pdev->dev,
 			 "terminal DMA barrier failed; retaining all device memory\n");
-		pci_disable_pcie_error_reporting(pdev);
 		return;
 	}
 
@@ -2775,8 +2792,6 @@ static void fm10k_remove(struct pci_dev *pdev)
 	free_netdev(netdev);
 
 	pci_release_mem_regions(pdev);
-
-	pci_disable_pcie_error_reporting(pdev);
 
 	pci_disable_device(pdev);
 }

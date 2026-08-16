@@ -8,6 +8,7 @@
 #include <linux/types.h>
 #include <linux/etherdevice.h>
 #include <linux/cpumask.h>
+#include <linux/completion.h>
 #include <linux/rtnetlink.h>
 #include <linux/if_vlan.h>
 #include <linux/pci.h>
@@ -232,14 +233,9 @@ struct fm10k_ring_feature {
 struct fm10k_iov_data {
 	unsigned int		num_vfs;
 	unsigned int		next_vf_mbx;
-	struct rcu_head		rcu;
+	atomic_t		active_readers;
+	struct completion	readers_done;
 	struct fm10k_vf_info	vf_info[0];
-};
-
-struct fm10k_udp_port {
-	struct list_head	list;
-	sa_family_t		sa_family;
-	__be16			port;
 };
 
 enum fm10k_macvlan_request_type {
@@ -264,6 +260,9 @@ struct fm10k_macvlan_request {
 	};
 	bool set;
 };
+
+/* Bound atomic control-plane allocations while allowing a full VLAN table. */
+#define FM10K_MACVLAN_QUEUE_MAX	65536U
 
 /* one work queue for entire driver */
 extern struct workqueue_struct *fm10k_workqueue;
@@ -378,7 +377,7 @@ struct fm10k_intfc {
 	struct fm10k_ring_feature ring_feature[RING_F_ARRAY_SIZE];
 
 	/* SR-IOV information management structure */
-	struct fm10k_iov_data *iov_data;
+	struct fm10k_iov_data __rcu *iov_data;
 	u16 init_vfs;
 
 	struct fm10k_hw_stats stats;
@@ -403,11 +402,12 @@ struct fm10k_intfc {
 	u32 rssrk[FM10K_RSSRK_SIZE];
 
 	/* UDP encapsulation port tracking information */
-	struct list_head vxlan_port;
-	struct list_head geneve_port;
+	__be16 vxlan_port;
+	__be16 geneve_port;
 
 	/* MAC/VLAN update queue */
 	struct list_head macvlan_requests;
+	u32 macvlan_requests_pending;
 	struct delayed_work macvlan_task;
 	/* MAC/VLAN update queue lock */
 	spinlock_t macvlan_lock;
@@ -598,6 +598,7 @@ int fm10k_queue_mac_request(struct fm10k_intfc *interface, u16 glort,
 			    const unsigned char *addr, u16 vid, bool set);
 void fm10k_clear_macvlan_queue(struct fm10k_intfc *interface,
 			       u16 glort, bool vlans);
+void fm10k_clear_all_macvlan_queue(struct fm10k_intfc *interface);
 
 /* UIO */
 #if IS_ENABLED(CONFIG_UIO)
@@ -614,10 +615,8 @@ static inline int fm10k_uio_probe(struct fm10k_intfc *interface) { return 0; }
 
 /* IES */
 __be16 ies_type_trans(struct sk_buff *skb);
-static inline bool fm10k_is_ies(struct net_device *dev)
+static inline bool fm10k_is_ies(const struct fm10k_intfc *interface)
 {
-	struct fm10k_intfc *interface = netdev_priv(dev);
-
 	return test_bit(FM10K_FLAG_IES_MODE, interface->flags);
 }
 
@@ -631,6 +630,8 @@ void fm10k_write_reta(struct fm10k_intfc *interface, const u32 *indir);
 int fm10k_check_options(struct fm10k_intfc *interface);
 
 /* IOV */
+struct fm10k_iov_data *fm10k_iov_data_get(struct fm10k_intfc *interface);
+void fm10k_iov_data_put(struct fm10k_iov_data *iov_data);
 s32 fm10k_iov_event(struct fm10k_intfc *interface);
 s32 fm10k_iov_mbx(struct fm10k_intfc *interface);
 void fm10k_iov_suspend(struct pci_dev *pdev);

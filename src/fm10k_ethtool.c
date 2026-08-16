@@ -19,7 +19,7 @@ struct fm10k_stats {
 
 #define FM10K_STAT_FIELDS(_type, _name, _stat) { \
 	.stat_string = _name, \
-	.sizeof_stat = FIELD_SIZEOF(_type, _stat), \
+	.sizeof_stat = sizeof_field(_type, _stat), \
 	.stat_offset = offsetof(_type, _stat) \
 }
 
@@ -506,14 +506,10 @@ static void fm10k_set_msglevel(struct net_device *netdev, u32 data)
 }
 
 static void fm10k_get_ringparam(struct net_device *netdev,
-				struct ethtool_ringparam *ring
-#ifdef HAVE_ETHTOOL_KERNEL_RINGPARAMS
-				,
+				struct ethtool_ringparam *ring,
 				struct kernel_ethtool_ringparam *kernel_ring
 				__always_unused,
-				struct netlink_ext_ack *extack __always_unused
-#endif
-				)
+				struct netlink_ext_ack *extack __always_unused)
 {
 	struct fm10k_intfc *interface = netdev_priv(netdev);
 
@@ -657,14 +653,10 @@ static const struct fm10k_ring_resize_exit_ops fm10k_ring_resize_exit_ops = {
 };
 
 static int fm10k_set_ringparam(struct net_device *netdev,
-			       struct ethtool_ringparam *ring
-#ifdef HAVE_ETHTOOL_KERNEL_RINGPARAMS
-			       ,
+			       struct ethtool_ringparam *ring,
 			       struct kernel_ethtool_ringparam *kernel_ring
 			       __always_unused,
-			       struct netlink_ext_ack *extack __always_unused
-#endif
-			       )
+			       struct netlink_ext_ack *extack __always_unused)
 {
 	struct fm10k_intfc *interface = netdev_priv(netdev);
 	struct fm10k_ring_resize_context context = {
@@ -763,14 +755,10 @@ clear_reset:
 }
 
 static int fm10k_get_coalesce(struct net_device *dev,
-			      struct ethtool_coalesce *ec
-#ifdef HAVE_ETHTOOL_KERNEL_COALESCE
-			      ,
+			      struct ethtool_coalesce *ec,
 			      struct kernel_ethtool_coalesce *kernel_coal
 			      __always_unused,
-			      struct netlink_ext_ack *extack __always_unused
-#endif
-			      )
+			      struct netlink_ext_ack *extack __always_unused)
 {
 	struct fm10k_intfc *interface = netdev_priv(dev);
 
@@ -784,14 +772,10 @@ static int fm10k_get_coalesce(struct net_device *dev,
 }
 
 static int fm10k_set_coalesce(struct net_device *dev,
-			      struct ethtool_coalesce *ec
-#ifdef HAVE_ETHTOOL_KERNEL_COALESCE
-			      ,
+			      struct ethtool_coalesce *ec,
 			      struct kernel_ethtool_coalesce *kernel_coal
 			      __always_unused,
-			      struct netlink_ext_ack *extack __always_unused
-#endif
-			      )
+			      struct netlink_ext_ack *extack __always_unused)
 {
 	struct fm10k_intfc *interface = netdev_priv(dev);
 	u16 tx_itr, rx_itr;
@@ -838,12 +822,12 @@ static int fm10k_get_rss_hash_opts(struct fm10k_intfc *interface,
 	case TCP_V4_FLOW:
 	case TCP_V6_FLOW:
 		cmd->data |= RXH_L4_B_0_1 | RXH_L4_B_2_3;
-		/* fall through */
+		fallthrough;
 	case UDP_V4_FLOW:
 		if (test_bit(FM10K_FLAG_RSS_FIELD_IPV4_UDP,
 			     interface->flags))
 			cmd->data |= RXH_L4_B_0_1 | RXH_L4_B_2_3;
-		/* fall through */
+		fallthrough;
 	case SCTP_V4_FLOW:
 	case SCTP_V6_FLOW:
 	case AH_ESP_V4_FLOW:
@@ -1229,20 +1213,15 @@ static u32 fm10k_get_rssrk_size(struct net_device __always_unused *netdev)
 	return FM10K_RSSRK_SIZE * FM10K_RSSRK_ENTRIES_PER_REG;
 }
 
-#ifdef HAVE_RXFH_HASHFUNC
-static int fm10k_get_rssh(struct net_device *netdev, u32 *indir, u8 *key,
-			  u8 *hfunc)
-#else
-static int fm10k_get_rssh(struct net_device *netdev, u32 *indir, u8 *key)
-#endif
+static int fm10k_get_rssh(struct net_device *netdev,
+			  struct ethtool_rxfh_param *rxfh)
 {
 	struct fm10k_intfc *interface = netdev_priv(netdev);
+	u32 *indir = rxfh->indir;
+	u8 *key = rxfh->key;
 	int i, err;
 
-#ifdef HAVE_RXFH_HASHFUNC
-	if (hfunc)
-		*hfunc = ETH_RSS_HASH_TOP;
-#endif
+	rxfh->hfunc = ETH_RSS_HASH_TOP;
 
 	err = fm10k_get_reta(netdev, indir);
 	if (err || !key)
@@ -1254,25 +1233,20 @@ static int fm10k_get_rssh(struct net_device *netdev, u32 *indir, u8 *key)
 	return 0;
 }
 
-#ifdef HAVE_RXFH_HASHFUNC
-static int fm10k_set_rssh(struct net_device *netdev, const u32 *indir,
-			  const u8 *key, const u8 hfunc)
-#elif defined(HAVE_RXFH_NONCONST)
-static int fm10k_set_rssh(struct net_device *netdev, u32 *indir, u8 *key)
-#else
-static int fm10k_set_rssh(struct net_device *netdev, const u32 *indir,
-			  const u8 *key)
-#endif
+static int fm10k_set_rssh(struct net_device *netdev,
+			  struct ethtool_rxfh_param *rxfh,
+			  struct netlink_ext_ack *extack __always_unused)
 {
 	struct fm10k_intfc *interface = netdev_priv(netdev);
 	struct fm10k_hw *hw = &interface->hw;
+	const u32 *indir = rxfh->indir;
+	const u8 *key = rxfh->key;
+	u8 hfunc = rxfh->hfunc;
 	int i, err;
 
-#ifdef HAVE_RXFH_HASHFUNC
-	/* We do not allow change in unsupported parameters */
+	/* We do not allow change in unsupported parameters. */
 	if (hfunc != ETH_RSS_HASH_NO_CHANGE && hfunc != ETH_RSS_HASH_TOP)
 		return -EOPNOTSUPP;
-#endif
 
 	err = fm10k_set_reta(netdev, indir);
 	if (err || !key)
@@ -1413,6 +1387,8 @@ static int fm10k_set_flags(struct net_device *netdev, u32 data)
 #endif /* HAVE_NDO_SET_FEATURES */
 
 static const struct ethtool_ops fm10k_ethtool_ops = {
+	.supported_coalesce_params = ETHTOOL_COALESCE_USECS |
+				     ETHTOOL_COALESCE_USE_ADAPTIVE,
 	.get_strings		= fm10k_get_strings,
 	.get_sset_count		= fm10k_get_sset_count,
 	.get_ethtool_stats      = fm10k_get_ethtool_stats,
