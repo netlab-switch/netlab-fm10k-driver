@@ -352,6 +352,24 @@ static void fm10k_rx_page_fault(struct fm10k_ring *rx_ring,
 	fm10k_service_event_schedule(interface);
 }
 
+static void fm10k_rx_length_fault(struct fm10k_ring *rx_ring,
+				  union fm10k_rx_desc *rx_desc,
+				  unsigned int size)
+{
+	struct fm10k_intfc *interface = rx_ring->q_vector->interface;
+
+	if (net_ratelimit())
+		netdev_err(rx_ring->netdev,
+			   "invalid Rx length on queue %u ntc=%u staterr=0x%08x len=%u\n",
+			   rx_ring->queue_index, rx_ring->next_to_clean,
+			   le32_to_cpu(rx_desc->d.staterr), size);
+
+	rx_ring->rx_stats.length_errors++;
+	rx_ring->rx_stats.errors++;
+	set_bit(FM10K_FLAG_RESET_REQUESTED, interface->flags);
+	fm10k_service_event_schedule(interface);
+}
+
 static struct sk_buff *fm10k_fetch_rx_buffer(struct fm10k_ring *rx_ring,
 					     union fm10k_rx_desc *rx_desc,
 					     struct sk_buff *skb)
@@ -360,6 +378,12 @@ static struct sk_buff *fm10k_fetch_rx_buffer(struct fm10k_ring *rx_ring,
 	struct fm10k_rx_buffer *rx_buffer;
 	enum fm10k_rx_page_action page_action;
 	struct page *page;
+
+	/* Never pass a device-corrupted descriptor length to DMA or skb APIs. */
+	if (unlikely(!size || size > FM10K_RX_BUFSZ)) {
+		fm10k_rx_length_fault(rx_ring, rx_desc, size);
+		return NULL;
+	}
 
 	rx_buffer = &rx_ring->rx_buffer[rx_ring->next_to_clean];
 	page = READ_ONCE(rx_buffer->page);
@@ -484,6 +508,7 @@ static void fm10k_type_trans(struct fm10k_ring *rx_ring,
 			     struct sk_buff *skb)
 {
 	struct net_device *dev = rx_ring->netdev;
+	struct fm10k_intfc *interface = netdev_priv(dev);
 #ifdef NETIF_F_HW_L2FW_DOFFLOAD
 	struct fm10k_l2_accel *l2_accel = rcu_dereference_bh(rx_ring->l2_accel);
 
@@ -511,8 +536,8 @@ static void fm10k_type_trans(struct fm10k_ring *rx_ring,
 	/* If we are not an IES interface or are and the packet is data-plane
 	 * traffic (i.e. has a known DGLORT) then just use eth_type_trans
 	 */
-	if (!fm10k_is_ies(dev) ||
-	    fm10k_glort_valid_pf(&((struct fm10k_intfc *)netdev_priv(dev))->hw,
+	if (!fm10k_is_ies(interface) ||
+	    fm10k_glort_valid_pf(&interface->hw,
 				 le16_to_cpu(FM10K_CB(skb)->fi.w.dglort)))
 		skb->protocol = eth_type_trans(skb, dev);
 	else
@@ -758,15 +783,8 @@ static int fm10k_clean_rx_irq(struct fm10k_q_vector *q_vector,
 static struct ethhdr *fm10k_port_is_vxlan(struct sk_buff *skb)
 {
 	struct fm10k_intfc *interface = netdev_priv(skb->dev);
-	struct fm10k_udp_port *vxlan_port;
 
-	/* we can only offload a vxlan if we recognize it as such */
-	vxlan_port = list_first_entry_or_null(&interface->vxlan_port,
-					      struct fm10k_udp_port, list);
-
-	if (!vxlan_port)
-		return NULL;
-	if (vxlan_port->port != udp_hdr(skb)->dest)
+	if (interface->vxlan_port != udp_hdr(skb)->dest)
 		return NULL;
 
 	/* return offset of udp_hdr plus 8 bytes for VXLAN header */
@@ -1009,7 +1027,7 @@ static void fm10k_tx_csum(struct fm10k_ring *tx_ring,
 		if (skb->encapsulation)
 			break;
 #endif
-		/* fall through */
+		fallthrough;
 	default:
 #ifdef HAVE_ENCAP_TSO_OFFLOAD
 		if (unlikely(net_ratelimit())) {
@@ -1243,12 +1261,19 @@ dma_error:
 netdev_tx_t fm10k_xmit_frame_ring(struct sk_buff *skb,
 				  struct fm10k_ring *tx_ring)
 {
-	u16 count = TXD_USE_COUNT(skb_headlen(skb));
+	u16 count;
 	struct fm10k_tx_buffer *first;
 	unsigned int zlen;
 	unsigned short f;
 	u32 tx_flags = 0;
 	int tso;
+
+	/* IES Tx removes the timestamp from the linear head before DMA mapping. */
+	if (skb->protocol == htons(ETH_P_IES) &&
+	    unlikely(!pskb_may_pull(skb, sizeof(struct fm10k_ies))))
+		goto out_free_skb;
+
+	count = TXD_USE_COUNT(skb_headlen(skb));
 
 	/* need: 1 descriptor per page * PAGE_SIZE/FM10K_MAX_DATA_PER_TXD,
 	 *       + 1 desc for skb_headlen/FM10K_MAX_DATA_PER_TXD,
@@ -1290,6 +1315,10 @@ out_drop:
 	dev_kfree_skb_any(first->skb);
 	first->skb = NULL;
 
+	return NETDEV_TX_OK;
+
+out_free_skb:
+	dev_kfree_skb_any(skb);
 	return NETDEV_TX_OK;
 }
 
@@ -1986,7 +2015,7 @@ static void fm10k_free_q_vectors(struct fm10k_intfc *interface)
 }
 
 /**
- * f10k_reset_msix_capability - reset MSI-X capability
+ * fm10k_reset_msix_capability - reset MSI-X capability
  * @interface: board private structure to initialize
  *
  * Reset the MSI-X capability back to its starting state
@@ -2009,7 +2038,7 @@ static void __fm10k_clear_queueing_scheme(struct fm10k_intfc *interface)
 }
 
 /**
- * f10k_init_msix_capability - configure MSI-X capability
+ * fm10k_init_msix_capability - configure MSI-X capability
  * @interface: board private structure to initialize
  *
  * Attempt to configure the interrupts using the best available

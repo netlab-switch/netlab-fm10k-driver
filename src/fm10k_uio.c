@@ -171,13 +171,17 @@ int fm10k_uio_probe(struct fm10k_intfc *interface)
 	struct fm10k_hw *hw = &interface->hw;
 	int err;
 
+	/* setup_tc() tears IRQ ownership down for every PF, including PFs for
+	 * which hardware does not grant BAR4 access.  Initialize the work item
+	 * before that per-PF capability check so cancel_work_sync() is always
+	 * valid.
+	 */
+	INIT_WORK(&interface->uio_task, fm10k_uio_irq_task);
+	set_bit(__FM10K_UIO_IRQ_DISABLED, interface->state);
+
 	/* Verify if BAR4 access is allowed, if not do nothing */
 	if (!interface->sw_addr)
 		return 0;
-
-	/* initialize uio task */
-	INIT_WORK(&interface->uio_task, fm10k_uio_irq_task);
-	set_bit(__FM10K_UIO_IRQ_DISABLED, interface->state);
 
 	/* set driver name and version */
 	uio->name = fm10k_driver_name;

@@ -9,6 +9,13 @@
 #else
 #define KERNEL_VERSION(a,b,c) (((a) << 16) + ((b) << 8) + (c))
 #endif
+
+/* NetLab-NG qualifies one distribution baseline at a time. */
+#ifndef RHEL_RELEASE_CODE
+#error "NetLab-NG fm10k requires the AlmaLinux/RHEL 9.8 kernel headers"
+#elif RHEL_RELEASE_CODE != RHEL_RELEASE_VERSION(9,8)
+#error "NetLab-NG fm10k is qualified only for AlmaLinux/RHEL 9.8"
+#endif
 #ifndef __has_include
 #define __has_include(x) 0
 #endif

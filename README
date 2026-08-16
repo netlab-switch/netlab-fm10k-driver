@@ -3,14 +3,15 @@ README for Intel(R) Ethernet Switch Host Interface Driver
 
 ===============================================================================
 
-November 26, 2018
+EL9 port update: August 15, 2026
 
 ===============================================================================
 
 Contents
 --------
 
-- NetLab SwitchOS Adaptation and Freeze Report
+- NetLab SwitchOS Adaptation and EL9 Port Report
+- Test Matrix
 - Overview
 - Building and Installation
 - Command Line Parameters
@@ -18,38 +19,139 @@ Contents
 - Known Issues
 
 
-NetLab SwitchOS Adaptation and Freeze Report
-============================================
+NetLab SwitchOS Adaptation and EL9 Port Report
+==============================================
 
 Purpose
 -------
 This repository carries the NetLab SwitchOS adaptation of the Intel(R) fm10k
 Ethernet Switch Host Interface Driver. The adapted module is intended for the
 NetLab SwitchOS switch host environment and its public L3 forwarding,
-replay/restart, link recovery, and long-soak validation workflow.
+replay/restart, link recovery, and long-soak validation workflow. The
+almalinux-9.8 branch ports that adaptation to the Enterprise Linux 9 kernel
+API while retaining the NetLab UIO, IRQ ownership, and DMA safety behavior.
 
-Adapted Target
---------------
+Current EL9 Port Target
+-----------------------
 - Project: NetLab SwitchOS
 - Driver base: Intel(R) fm10k 0.27.1
 - NetLab module version: 0.27.1-netlab
 - Module description: NetLab Switch OS fm10k Ethernet Switch Host Interface
   Driver
-- Target kernel: 4.18.0-553.124.1.el8_10.x86_64
-- Target OS family: RHEL 8.10 compatible kernel and module ABI
-- Frozen commit: 78f3933 Mark fm10k module metadata for NetLab
-- Frozen module srcversion: D857784FB5318303E2AD1C2
+- Branch: almalinux-9.8
+- Target kernel: 5.14.0-687.38.1.el9_8.x86_64
+- Target OS family: AlmaLinux 9.8 / RHEL 9.8 compatible kernel ABI
+- API reference: the in-tree fm10k driver from
+  kernel-5.14.0-687.38.1.el9_8.src.rpm
+- Installed module srcversion: D4C24BA5F020A156834A772
+- Status: candidate installed in the target kernel's `updates/` tree, included
+  in initramfs, reboot-loaded, and device-local hardware qualification passed
 
-Design Freeze Evidence
-----------------------
-- Build validation passed with `make -C src` against
-  4.18.0-553.124.1.el8_10.x86_64 kernel headers.
+EL9 Port Evidence
+-----------------
+- `make -C src checkwarnings` completes against the exact target headers.
+- `make -C tests check` passes the transaction fault-injection test and all
+  29 source safety contracts plus 10 hardware-harness unit tests.
+- `make -C src sparse` checks every translation unit. Its only diagnostic is
+  the reviewed conditional-context warning around the balanced
+  `spin_trylock()` path in `fm10k_msix_mbx_pf()`.
 - `modinfo src/fm10k.ko` reports:
   - `version: 0.27.1-netlab`
   - `description: NetLab Switch OS fm10k Ethernet Switch Host Interface Driver`
-  - `srcversion: D857784FB5318303E2AD1C2`
+  - `rhelversion: 9.8`
   - `depends: uio`
-  - `vermagic: 4.18.0-553.124.1.el8_10.x86_64 SMP mod_unload modversions`
+  - `vermagic: 5.14.0-687.38.1.el9_8.x86_64 SMP preempt mod_unload modversions`
+- The EL9 port follows the distribution fm10k implementation for the modern
+  timer, ethtool, UDP tunnel, and u64 statistics APIs. NetLab-specific ring
+  transactions and failure ordering remain guarded by the existing tests.
+- The reboot-loaded module and worktree candidate have identical srcversion
+  and SHA-256. Both Intel `8086:15a4` PFs (`0000:6f:00.0`/`ens11` and
+  `0000:70:00.0`/`ens13`) bind to `0.27.1-netlab`. Hardware grants BAR4 UIO
+  access only to `0000:70:00.0`, which exposes one 64 MiB `fm10k` UIO map.
+- A 100-iteration topology run passed channel, ring, link, debugfs, and UIO
+  IRQ-control stress on both PFs. The concurrent debugfs reader completed
+  3,258 snapshots and the test-window kernel journal had no new entries.
+- The full hardware gate also completed three fail-closed SR-IOV allocation
+  rounds on both PFs. This switch has not yet assigned a valid GLORT to either
+  PF, so positive VF creation is unavailable; every rejected allocation left
+  zero VFs, no `virtfn` links, a bound driver, and working ethtool state.
+
+Hardware-Discovered Stability Fixes
+-----------------------------------
+- UIO work and its disabled state are initialized before checking the per-PF
+  BAR4 permission. Queue reconfiguration can therefore call
+  `fm10k_uio_free_irq()` safely even on a PF which does not expose UIO.
+- A debugfs descriptor open now takes an immutable ring snapshot only after a
+  non-blocking RTNL acquisition. Returning `-EAGAIN` under RTNL contention
+  prevents the debugfs active-open pin from deadlocking with queue teardown in
+  `debugfs_remove_recursive()`. The hardware harness retries this documented
+  transient result and races descriptor readers against topology changes.
+
+Hardware Validation Gate
+------------------------
+The candidate has passed the scoped, device-local hardware harness below. The
+harness refuses implicit device discovery, non-FM10K PCI IDs, and configured
+interfaces unless an operator explicitly overrides the last check. It never
+installs, unloads, or replaces a kernel module. Mutating tests restore the
+original PF link, MTU, ring, channel, and SR-IOV state on exit. Qualification
+must still cover switch-manager GLORT provisioning, positive PF/VF lifecycle,
+data-plane replay, and the long traffic soak before this branch becomes a new
+frozen baseline.
+
+
+Test Matrix
+===========
+
+The default test target is offline and safe to run without hardware:
+
+    make -C tests check
+
+It covers the resource-transaction fault injection tests, kernel-only source
+ownership contracts, and unit tests for the hardware harness safety and output
+parsers. The complete EL9 static gate adds a warning-clean module build and
+sparse analysis:
+
+    make -C tests static
+
+Hardware tests always require an explicit whitespace-separated list of PCI
+BDFs. `hardware-preflight` is read-only and can run against the distribution
+driver. `hardware-smoke` is also read-only, but requires the running module's
+version and srcversion to exactly match `src/fm10k.ko`; it then verifies
+ethtool, debugfs, SR-IOV capability, and UIO on every PF whose hardware sets
+`FM10K_CTRL_BAR4_ALLOWED`:
+
+    make -C tests hardware-preflight \
+        DEVICES="0000:6f:00.0 0000:70:00.0"
+    make -C tests hardware-smoke \
+        DEVICES="0000:6f:00.0 0000:70:00.0"
+
+Do not use the harness to unload a running distribution fm10k module. The EL9
+distribution driver can wait indefinitely in `fm10k_reset_rx_state()` when a
+pending MAC/VLAN work item cannot complete, holding RTNL during `ndo_stop`.
+The NetLab candidate contains a bounded, synchronized shutdown path for this
+condition. Select the candidate through the normal `modules_install`, `depmod`,
+initramfs update, and planned reboot workflow, verify its version/srcversion,
+and only then run the mutating gates. Ad-hoc recovery modules which reach into
+another driver's `netdev_priv` state are outside the supported test workflow.
+
+The stress gate holds debugfs descriptor snapshots open while changing channel
+and ring topology, concurrently reads descriptors, toggles UIO interrupt
+control, and flaps each PF. The full gate also repeats SR-IOV VF creation and
+destruction. If the switch manager has not assigned a valid PF GLORT, it tests
+and reports the rejected allocation cleanup path instead of claiming a
+positive VF lifecycle. Both scan the test-window kernel journal for crash
+signatures:
+
+    make -C tests hardware-stress \
+        DEVICES="0000:6f:00.0 0000:70:00.0" ITERATIONS=10
+    make -C tests hardware-full \
+        DEVICES="0000:6f:00.0 0000:70:00.0" ITERATIONS=10
+
+Historical EL8.10 Freeze Evidence
+---------------------------------
+- Frozen target: 4.18.0-553.124.1.el8_10.x86_64
+- Frozen commit: 78f3933 Mark fm10k module metadata for NetLab
+- Frozen module srcversion: D857784FB5318303E2AD1C2
 - The NetLab SwitchOS adaptation was validated by the 480 minute soak log:
   `/opt/netlab/.tmp/soak-logs/fm10k-480m-20260706-003448.log`.
 - Soak verdict: pass.
@@ -64,14 +166,8 @@ Design Freeze Evidence
   BUG, NETDEV WATCHDOG, DMA quiesce failure, reset failure, or workqueue
   lifetime failure.
 
-Freeze Conclusion
------------------
-The fm10k driver adaptation is design-frozen for NetLab SwitchOS integration at
-commit `78f3933` with module version `0.27.1-netlab`. The project has completed
-the required build, module identity, public L3 forwarding, replay/restart, link
-recovery, and long-soak validation for the stated NetLab SwitchOS target. Any
-future behavior-changing driver patch should restart the validation cycle before
-replacing this frozen baseline.
+The EL8.10 result remains the historical design-frozen baseline. The EL9.8
+candidate must complete the same validation cycle before replacing it.
 
 
 Important Notes
@@ -94,7 +190,11 @@ instructions.
 
 Overview
 ========
-This driver supports kernel versions 2.6.32 and newer.
+This NetLab-NG branch supports the AlmaLinux/RHEL 9.8 LTS baseline only. It
+intentionally uses that baseline's native networking APIs and does not promise
+source or module compatibility with older kernels or unspecified future
+Enterprise Linux releases. A later LTS baseline will be handled as an explicit
+port and qualification cycle.
 
 Driver information can be obtained using ethtool, lspci, and iproute2 ip.
 Instructions on updating ethtool can be found in the section Additional
@@ -178,17 +278,17 @@ VERSION>/updates/drivers/net/ethernet/intel/fm10k/fm10k.ko
    The install location listed above is the default location. This may differ
    for various Linux distributions.
 
-5. Load the module using the modprobe command.
+5. Install and select the module through a planned reboot. Do not hot-unload a
+   live fm10k instance on this platform. After `modules_install`, update module
+   dependencies and initramfs, reboot, and verify that the loaded version and
+   srcversion match the candidate before running mutating tests:
 
-   To check the version of the driver and then load it:
-
+   # depmod -a
+   # dracut --force
+   # reboot
    # modinfo fm10k
-   # modprobe fm10k [parameter=port1_value,port2_value]
-
-   Alternately, make sure that any older fm10k drivers are removed from the
-   kernel before loading the new module:
-
-   # rmmod fm10k; modprobe fm10k
+   # cat /sys/module/fm10k/version
+   # cat /sys/module/fm10k/srcversion
 
 6. Assign an IP address to the interface by entering the following,
    where ethX is the interface name that was shown in dmesg after modprobe:

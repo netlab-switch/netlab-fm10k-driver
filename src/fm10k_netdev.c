@@ -390,252 +390,51 @@ static void fm10k_request_glort_range(struct fm10k_intfc *interface)
 }
 
 /**
- * fm10k_free_udp_port_info
+ * fm10k_restore_udp_port_info - restore tunnel configuration after reset
  * @interface: board private structure
- *
- * This function frees both geneve_port and vxlan_port structures
- **/
-static void fm10k_free_udp_port_info(struct fm10k_intfc *interface)
-{
-	struct fm10k_udp_port *port;
-
-	/* flush all entries from vxlan list */
-	port = list_first_entry_or_null(&interface->vxlan_port,
-					struct fm10k_udp_port, list);
-	while (port) {
-		list_del(&port->list);
-		kfree(port);
-		port = list_first_entry_or_null(&interface->vxlan_port,
-						struct fm10k_udp_port, list);
-	}
-
-	/* flush all entries from geneve list */
-	port = list_first_entry_or_null(&interface->geneve_port,
-					struct fm10k_udp_port, list);
-	while (port) {
-		list_del(&port->list);
-		kfree(port);
-		port = list_first_entry_or_null(&interface->geneve_port,
-						struct fm10k_udp_port, list);
-	}
-}
-
-/**
- * fm10k_restore_udp_port_info
- * @interface: board private structure
- *
- * This function restores the value in the tunnel_cfg register(s) after reset
- **/
+ */
 static void fm10k_restore_udp_port_info(struct fm10k_intfc *interface)
 {
 	struct fm10k_hw *hw = &interface->hw;
-	struct fm10k_udp_port *port;
 
 	/* only the PF supports configuring tunnels */
 	if (hw->mac.type != fm10k_mac_pf)
 		return;
 
-	port = list_first_entry_or_null(&interface->vxlan_port,
-					struct fm10k_udp_port, list);
-
-	/* restore tunnel configuration register */
 	fm10k_write_reg(hw, FM10K_TUNNEL_CFG,
-			(port ? ntohs(port->port) : 0) |
+			ntohs(interface->vxlan_port) |
 			(ETH_P_TEB << FM10K_TUNNEL_CFG_NVGRE_SHIFT));
-
-	port = list_first_entry_or_null(&interface->geneve_port,
-					struct fm10k_udp_port, list);
-
-	/* restore Geneve tunnel configuration register */
 	fm10k_write_reg(hw, FM10K_TUNNEL_CFG_GENEVE,
-			(port ? ntohs(port->port) : 0));
-}
-
-static struct fm10k_udp_port *
-fm10k_remove_tunnel_port(struct list_head *ports,
-			 struct udp_tunnel_info *ti)
-{
-	struct fm10k_udp_port *port;
-
-	list_for_each_entry(port, ports, list) {
-		if ((port->port == ti->port) &&
-		    (port->sa_family == ti->sa_family)) {
-			list_del(&port->list);
-			return port;
-		}
-	}
-
-	return NULL;
-}
-
-static void fm10k_insert_tunnel_port(struct list_head *ports,
-				     struct udp_tunnel_info *ti)
-{
-	struct fm10k_udp_port *port;
-
-	/* remove existing port entry from the list so that the newest items
-	 * are always at the tail of the list.
-	 */
-	port = fm10k_remove_tunnel_port(ports, ti);
-	if (!port) {
-		port = kmalloc(sizeof(*port), GFP_ATOMIC);
-		if  (!port)
-			return;
-		port->port = ti->port;
-		port->sa_family = ti->sa_family;
-	}
-
-	list_add_tail(&port->list, ports);
+			ntohs(interface->geneve_port));
 }
 
 /**
- * fm10k_udp_tunnel_add
+ * fm10k_udp_tunnel_sync - synchronize a kernel-managed UDP tunnel table
  * @dev: network interface device structure
- * @ti: Tunnel endpoint information
- *
- * This function is called when a new UDP tunnel port has been added.
- * Due to hardware restrictions, only one port per type can be offloaded at
- * once.
- **/
-__maybe_unused
-static void fm10k_udp_tunnel_add(struct net_device *dev,
-				 struct udp_tunnel_info *ti)
+ * @table: tunnel table index in fm10k_udp_tunnels
+ */
+static int fm10k_udp_tunnel_sync(struct net_device *dev, unsigned int table)
 {
 	struct fm10k_intfc *interface = netdev_priv(dev);
+	struct udp_tunnel_info ti = { };
 
-	/* only the PF supports configuring tunnels */
-	if (interface->hw.mac.type != fm10k_mac_pf)
-		return;
-
-	switch (ti->type) {
-	case UDP_TUNNEL_TYPE_VXLAN:
-		fm10k_insert_tunnel_port(&interface->vxlan_port, ti);
-		break;
-	case UDP_TUNNEL_TYPE_GENEVE:
-		fm10k_insert_tunnel_port(&interface->geneve_port, ti);
-		break;
-	default:
-		return;
-	}
+	udp_tunnel_nic_get_port(dev, table, 0, &ti);
+	if (!table)
+		interface->vxlan_port = ti.port;
+	else
+		interface->geneve_port = ti.port;
 
 	fm10k_restore_udp_port_info(interface);
+	return 0;
 }
 
-/**
- * fm10k_udp_tunnel_del
- * @dev: network interface device structure
- * @ti: Tunnel end point information
- *
- * This function is called when a new UDP tunnel port is deleted. The freed
- * port will be removed from the list, then we reprogram the offloaded port
- * based on the head of the list.
- **/
-__maybe_unused
-static void fm10k_udp_tunnel_del(struct net_device *dev,
-				 struct udp_tunnel_info *ti)
-{
-	struct fm10k_intfc *interface = netdev_priv(dev);
-	struct fm10k_udp_port *port = NULL;
-
-	if (interface->hw.mac.type != fm10k_mac_pf)
-		return;
-
-	switch (ti->type) {
-	case UDP_TUNNEL_TYPE_VXLAN:
-		port = fm10k_remove_tunnel_port(&interface->vxlan_port, ti);
-		break;
-	case UDP_TUNNEL_TYPE_GENEVE:
-		port = fm10k_remove_tunnel_port(&interface->geneve_port, ti);
-		break;
-	default:
-		return;
-	}
-
-	/* if we did remove a port we need to free its memory */
-	kfree(port);
-
-	fm10k_restore_udp_port_info(interface);
-}
-
-#ifdef HAVE_VXLAN_RX_OFFLOAD
-/**
- * fm10k_add_vxlan_port
- * @dev: network interface device structure
- * @sa_family: Address family of added port
- * @port: Port number in use for VXLAN
- *
- **/
-static void fm10k_add_vxlan_port(struct net_device *dev,
-				 sa_family_t sa_family, __be16 port)
-{
-	struct udp_tunnel_info ti = {
-		.type = UDP_TUNNEL_TYPE_VXLAN,
-		.sa_family = sa_family,
-		.port = port,
-	};
-
-	fm10k_udp_tunnel_add(dev, &ti);
-}
-
-/**
- * fm10k_del_vxlan_port
- * @dev: network interface device structure
- * @sa_family: Address family of deleted port
- * @port: Port number in use for VXLAN
- *
- **/
-static void fm10k_del_vxlan_port(struct net_device *dev,
-				 sa_family_t sa_family, __be16 port)
-{
-	struct udp_tunnel_info ti = {
-		.type = UDP_TUNNEL_TYPE_VXLAN,
-		.sa_family = sa_family,
-		.port = port,
-	};
-
-	fm10k_udp_tunnel_del(dev, &ti);
-}
-#endif /* HAVE_VXLAN_RX_OFFLOAD */
-
-#ifdef HAVE_GENEVE_RX_OFFLOAD
-/**
- * fm10k_add_geneve_port
- * @dev: network interface device structure
- * @sa_family: Address family of added port
- * @port: Port number in use for GENEVE
- *
- **/
-static void fm10k_add_geneve_port(struct net_device *dev,
-				  sa_family_t sa_family, __be16 port)
-{
-	struct udp_tunnel_info ti = {
-		.type = UDP_TUNNEL_TYPE_GENEVE,
-		.sa_family = sa_family,
-		.port = port,
-	};
-
-	fm10k_udp_tunnel_add(dev, &ti);
-}
-
-/**
- * fm10k_del_geneve_port
- * @dev: network interface device structure
- * @sa_family: Address family of deleted port
- * @port: Port number in use for GENEVE
- *
- **/
-static void fm10k_del_geneve_port(struct net_device *dev,
-				  sa_family_t sa_family, __be16 port)
-{
-	struct udp_tunnel_info ti = {
-		.type = UDP_TUNNEL_TYPE_GENEVE,
-		.sa_family = sa_family,
-		.port = port,
-	};
-
-	fm10k_udp_tunnel_del(dev, &ti);
-}
-#endif /* HAVE_GENEVE_RX_OFFLOAD */
+static const struct udp_tunnel_nic_info fm10k_udp_tunnels = {
+	.sync_table	= fm10k_udp_tunnel_sync,
+	.tables		= {
+		{ .n_entries = 1, .tunnel_types = UDP_TUNNEL_TYPE_VXLAN },
+		{ .n_entries = 1, .tunnel_types = UDP_TUNNEL_TYPE_GENEVE },
+	},
+};
 
 /**
  * fm10k_open - Called when a network interface is made active
@@ -693,10 +492,6 @@ int fm10k_open(struct net_device *netdev)
 #if defined(HAVE_GENEVE_RX_OFFLOAD) && !defined(HAVE_UDP_ENC_RX_OFFLOAD)
 	geneve_get_rx_port(netdev);
 #endif
-#ifdef HAVE_UDP_ENC_RX_OFFLOAD
-	udp_tunnel_get_rx_info(netdev);
-#endif
-
 	err = fm10k_up(interface);
 	if (err)
 		goto err_set_queues;
@@ -744,8 +539,6 @@ int fm10k_close(struct net_device *netdev)
 		return err;
 
 	fm10k_qv_free_irq(interface);
-
-	fm10k_free_udp_port_info(interface);
 
 	fm10k_free_all_tx_resources(interface);
 	fm10k_free_all_rx_resources(interface);
@@ -897,22 +690,48 @@ static bool fm10k_host_mbx_ready(struct fm10k_intfc *interface)
 }
 
 /**
- * fm10k_queue_vlan_request - Queue a VLAN update request
+ * fm10k_queue_macvlan_request - Queue a MAC or VLAN update request
  * @interface: the fm10k interface structure
- * @vid: the VLAN vid
- * @vsi: VSI index number
- * @set: whether to set or clear
+ * @request: fully initialized request owned by this helper
  *
  * This function queues up a VLAN update. For VFs, this must be sent to the
  * managing PF over the mailbox. For PFs, we'll use the same handling so that
  * it's similar to the VF. This avoids storming the PF<->VF mailbox with too
  * many VLAN updates during reset.
  */
+static int
+fm10k_queue_macvlan_request(struct fm10k_intfc *interface,
+			    struct fm10k_macvlan_request *request)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&interface->macvlan_lock, flags);
+	if (interface->macvlan_requests_pending >= FM10K_MACVLAN_QUEUE_MAX) {
+		spin_unlock_irqrestore(&interface->macvlan_lock, flags);
+		kfree(request);
+		return -ENOSPC;
+	}
+
+	list_add_tail(&request->list, &interface->macvlan_requests);
+	interface->macvlan_requests_pending++;
+	spin_unlock_irqrestore(&interface->macvlan_lock, flags);
+
+	fm10k_macvlan_schedule(interface);
+	return 0;
+}
+
+/**
+ * fm10k_queue_vlan_request - Queue a VLAN update request
+ * @interface: the fm10k interface structure
+ * @vid: the VLAN vid
+ * @vsi: VSI index number
+ * @set: whether to set or clear
+ */
+
 int fm10k_queue_vlan_request(struct fm10k_intfc *interface,
 			     u32 vid, u8 vsi, bool set)
 {
 	struct fm10k_macvlan_request *request;
-	unsigned long flags;
 
 	/* This must be atomic since we may be called while the netdev
 	 * addr_list_lock is held
@@ -926,13 +745,7 @@ int fm10k_queue_vlan_request(struct fm10k_intfc *interface,
 	request->vlan.vsi = vsi;
 	request->set = set;
 
-	spin_lock_irqsave(&interface->macvlan_lock, flags);
-	list_add_tail(&request->list, &interface->macvlan_requests);
-	spin_unlock_irqrestore(&interface->macvlan_lock, flags);
-
-	fm10k_macvlan_schedule(interface);
-
-	return 0;
+	return fm10k_queue_macvlan_request(interface, request);
 }
 
 /**
@@ -951,7 +764,6 @@ int fm10k_queue_mac_request(struct fm10k_intfc *interface, u16 glort,
 			    const unsigned char *addr, u16 vid, bool set)
 {
 	struct fm10k_macvlan_request *request;
-	unsigned long flags;
 
 	/* This must be atomic since we may be called while the netdev
 	 * addr_list_lock is held
@@ -970,13 +782,7 @@ int fm10k_queue_mac_request(struct fm10k_intfc *interface, u16 glort,
 	request->mac.vid = vid;
 	request->set = set;
 
-	spin_lock_irqsave(&interface->macvlan_lock, flags);
-	list_add_tail(&request->list, &interface->macvlan_requests);
-	spin_unlock_irqrestore(&interface->macvlan_lock, flags);
-
-	fm10k_macvlan_schedule(interface);
-
-	return 0;
+	return fm10k_queue_macvlan_request(interface, request);
 }
 
 /**
@@ -999,22 +805,43 @@ void fm10k_clear_macvlan_queue(struct fm10k_intfc *interface,
 
 	/* Free any outstanding MAC/VLAN requests for this interface */
 	list_for_each_entry_safe(r, tmp, &interface->macvlan_requests, list) {
+		bool remove = false;
+
 		switch (r->type) {
 		case FM10K_MC_MAC_REQUEST:
 		case FM10K_UC_MAC_REQUEST:
-			/* Don't free requests for other interfaces */
-			if (r->mac.glort != glort)
-				break;
-			/* fall through */
+			remove = r->mac.glort == glort;
+			break;
 		case FM10K_VLAN_REQUEST:
-			if (vlans) {
-				list_del(&r->list);
-				kfree(r);
-			}
+			remove = vlans;
 			break;
 		}
+
+		if (!remove)
+			continue;
+
+		list_del(&r->list);
+		interface->macvlan_requests_pending--;
+		kfree(r);
 	}
 
+	spin_unlock_irqrestore(&interface->macvlan_lock, flags);
+}
+
+void fm10k_clear_all_macvlan_queue(struct fm10k_intfc *interface)
+{
+	struct fm10k_macvlan_request *request, *next;
+	unsigned long flags;
+
+	spin_lock_irqsave(&interface->macvlan_lock, flags);
+	list_for_each_entry_safe(request, next, &interface->macvlan_requests,
+				 list) {
+		list_del(&request->list);
+		interface->macvlan_requests_pending--;
+		kfree(request);
+	}
+	WARN_ON_ONCE(interface->macvlan_requests_pending);
+	interface->macvlan_requests_pending = 0;
 	spin_unlock_irqrestore(&interface->macvlan_lock, flags);
 }
 
@@ -1125,7 +952,7 @@ static int fm10k_update_vid(struct net_device *netdev, u16 vid, bool set)
 	/* only need to update the VLAN table if not in promiscuous mode
 	 * and not an IES interface. Always update for a VF.
 	 */
-	if (!(netdev->flags & IFF_PROMISC || fm10k_is_ies(netdev)) ||
+	if (!(netdev->flags & IFF_PROMISC || fm10k_is_ies(interface)) ||
 	    hw->mac.type == fm10k_mac_vf) {
 		err = fm10k_queue_vlan_request(interface, vid, 0, set);
 		if (err)
@@ -1380,7 +1207,7 @@ static void fm10k_set_rx_mode(struct net_device *dev)
 		/* update VLAN table for promiscuous related changes when
 		 * ies-tagging is not enabled
 		 */
-		if (!fm10k_is_ies(dev)) {
+		if (!fm10k_is_ies(interface)) {
 			/* update VLAN table when entering promiscuous mode */
 			if (xcast_mode == FM10K_XCAST_MODE_PROMISC)
 				fm10k_queue_vlan_request(interface,
@@ -1442,7 +1269,7 @@ void fm10k_restore_rx_state(struct fm10k_intfc *interface)
 		hw->mac.ops.update_lport_state(hw, glort,
 					       interface->glort_count, true);
 
-	if (xcast_mode == FM10K_XCAST_MODE_PROMISC || fm10k_is_ies(netdev)) {
+	if (xcast_mode == FM10K_XCAST_MODE_PROMISC || fm10k_is_ies(interface)) {
 		/* Set VLAN table */
 		fm10k_queue_vlan_request(interface, FM10K_VLAN_ALL, 0, true);
 	} else {
@@ -1534,8 +1361,8 @@ int fm10k_reset_rx_state(struct fm10k_intfc *interface)
 		usleep_range(1000, 2000);
 	}
 
-	/* Cancel pending MAC/VLAN requests */
-	fm10k_clear_macvlan_queue(interface, interface->glort, true);
+	/* A full Rx reset rebuilds every PF, macvlan and VF filter generation. */
+	fm10k_clear_all_macvlan_queue(interface);
 
 	fm10k_mbx_lock(interface);
 
@@ -1589,10 +1416,10 @@ fm10k_get_stats64(struct net_device *netdev, struct rtnl_link_stats64 *stats)
 			continue;
 
 		do {
-			start = u64_stats_fetch_begin_irq(&ring->syncp);
+			start = u64_stats_fetch_begin(&ring->syncp);
 			packets = ring->stats.packets;
 			bytes   = ring->stats.bytes;
-		} while (u64_stats_fetch_retry_irq(&ring->syncp, start));
+		} while (u64_stats_fetch_retry(&ring->syncp, start));
 
 		stats->rx_packets += packets;
 		stats->rx_bytes   += bytes;
@@ -1605,10 +1432,10 @@ fm10k_get_stats64(struct net_device *netdev, struct rtnl_link_stats64 *stats)
 			continue;
 
 		do {
-			start = u64_stats_fetch_begin_irq(&ring->syncp);
+			start = u64_stats_fetch_begin(&ring->syncp);
 			packets = ring->stats.packets;
 			bytes   = ring->stats.bytes;
-		} while (u64_stats_fetch_retry_irq(&ring->syncp, start));
+		} while (u64_stats_fetch_retry(&ring->syncp, start));
 
 		stats->tx_packets += packets;
 		stats->tx_bytes   += bytes;
@@ -1995,14 +1822,6 @@ static const struct net_device_ops fm10k_netdev_ops = {
 	.ndo_fdb_dump		= ndo_dflt_fdb_dump,
 #endif
 #endif
-#ifdef HAVE_VXLAN_RX_OFFLOAD
-	.ndo_add_vxlan_port	= fm10k_add_vxlan_port,
-	.ndo_del_vxlan_port	= fm10k_del_vxlan_port,
-#endif
-#ifdef HAVE_GENEVE_RX_OFFLOAD
-	.ndo_add_geneve_port	= fm10k_add_geneve_port,
-	.ndo_del_geneve_port	= fm10k_del_geneve_port,
-#endif
 #ifdef HAVE_RHEL7_NET_DEVICE_OPS_EXT
 	.ndo_size		= sizeof(const struct net_device_ops),
 
@@ -2015,10 +1834,6 @@ static const struct net_device_ops fm10k_netdev_ops = {
 #ifdef HAVE_RHEL7_NETDEV_OPS_EXT_NDO_SET_VF_VLAN
 	.ndo_set_vf_vlan	= fm10k_ndo_set_vf_vlan,
 #endif /* HAVE_RHEL7_NETDEV_OPS_EXT_NDO_SET_VF_VLAN */
-#ifdef HAVE_UDP_ENC_RX_OFFLOAD
-	.ndo_udp_tunnel_add	= fm10k_udp_tunnel_add,
-	.ndo_udp_tunnel_del	= fm10k_udp_tunnel_del,
-#endif
 #ifdef NETIF_F_HW_L2FW_DOFFLOAD
 	.ndo_dfwd_add_station	= fm10k_dfwd_add_station,
 	.ndo_dfwd_del_station	= fm10k_dfwd_del_station,
@@ -2089,6 +1904,7 @@ struct net_device *fm10k_alloc_netdev(void)
 #ifdef HAVE_ENCAP_TSO_OFFLOAD
 		dev->features |= NETIF_F_GSO_UDP_TUNNEL;
 #endif
+		dev->udp_tunnel_nic_info = &fm10k_udp_tunnels;
 	}
 #endif
 

@@ -27,6 +27,8 @@ def main() -> int:
     netdev_source = (ROOT / "src/fm10k_netdev.c").read_text()
     uio_source = (ROOT / "src/fm10k_uio.c").read_text()
     debugfs_source = (ROOT / "src/fm10k_debugfs.c").read_text()
+    iov_source = (ROOT / "src/fm10k_iov.c").read_text()
+    kcompat_source = (ROOT / "src/kcompat.h").read_text()
     down = function_body(pci_source, "int fm10k_down(", "/**\n * fm10k_sw_init")
     resize = function_body(
         ethtool_source, "static int fm10k_set_ringparam(",
@@ -42,7 +44,7 @@ def main() -> int:
     )
     queue_clear_impl = function_body(
         main_source, "static void __fm10k_clear_queueing_scheme(",
-        "/**\n * f10k_init_msix_capability",
+        "/**\n * fm10k_init_msix_capability",
     )
     queue_clear_start = main_source.find("void fm10k_clear_queueing_scheme(")
     queue_clear_end = main_source.find(
@@ -89,6 +91,16 @@ def main() -> int:
         pci_source, "void fm10k_update_stats(",
         "/**\n * fm10k_watchdog_flush_tx",
     )
+    fetch_rx = function_body(
+        main_source, "static struct sk_buff *fm10k_fetch_rx_buffer(",
+        "static inline void fm10k_rx_checksum(",
+    )
+    xmit_ring = function_body(
+        main_source, "netdev_tx_t fm10k_xmit_frame_ring(",
+        "static u64 fm10k_get_tx_completed(",
+    )
+    # Keep these cross-subsystem lifetime contracts close to the crash-path
+    # ordering checks above; they intentionally validate ownership, not style.
     pci_barrier = function_body(
         pci_source, "static bool fm10k_pci_master_barrier(",
         "static bool fm10k_quiesce_dma_before_release(",
@@ -117,6 +129,18 @@ def main() -> int:
         "/*\n * fm10k_up() intentionally",
     )
     failed = 0
+    failed += check(
+        "EL9.8 is the only build baseline and uses modern networking APIs",
+        "RHEL_RELEASE_CODE != RHEL_RELEASE_VERSION(9,8)" in kcompat_source
+        and "qualified only for AlmaLinux/RHEL 9.8" in kcompat_source
+        and "timer_container_of(interface, t" in pci_source
+        and "struct ethtool_rxfh_param *rxfh" in ethtool_source
+        and "struct udp_tunnel_nic_info fm10k_udp_tunnels" in netdev_source
+        and "dev->udp_tunnel_nic_info = &fm10k_udp_tunnels" in netdev_source
+        and "u64_stats_fetch_begin(&ring->syncp)" in netdev_source
+        and "from_timer(interface, t" not in pci_source
+        and "ndo_udp_tunnel_add" not in netdev_source,
+    )
     failed += check(
         "DMA failure has one shared ring-topology guard",
         "static inline bool fm10k_ring_topology_blocked" in header_source
@@ -230,6 +254,15 @@ def main() -> int:
         and "set_bit(__FM10K_UIO_IRQ_REQUESTED" in uio_request
         and "set_bit(__FM10K_UIO_IRQ_REQUESTED" in uio_probe,
     )
+    uio_work_init = uio_probe.find("INIT_WORK(&interface->uio_task")
+    uio_bar_check = uio_probe.find("if (!interface->sw_addr)")
+    failed += check(
+        "UIO work exists even when hardware denies BAR4 access",
+        0 <= uio_work_init < uio_bar_check
+        and "set_bit(__FM10K_UIO_IRQ_DISABLED" in
+        uio_probe[uio_work_init:uio_bar_check]
+        and "cancel_work_sync(&interface->uio_task);" in uio_free,
+    )
     request_check = reset_subtask.find(
         "test_bit(FM10K_FLAG_RESET_REQUESTED"
     )
@@ -327,6 +360,146 @@ def main() -> int:
         and "desc_file->ring = NULL" in debugfs_source
         and "s->private;" in debugfs_source
         and "struct fm10k_ring *ring = s->private" not in debugfs_source,
+    )
+    debug_open = function_body(
+        debugfs_source, "static int fm10k_dbg_desc_open(",
+        "static int fm10k_dbg_desc_release(",
+    )
+    failed += check(
+        "debugfs descriptor opens never wait on RTNL behind removal",
+        0 <= debug_open.find("if (!rtnl_trylock())")
+        < debug_open.find("return -EAGAIN;")
+        < debug_open.find("debugfs_file_get(")
+        < debug_open.find("memcpy(snapshot->data, ring->desc")
+        < debug_open.find("rtnl_unlock()")
+        and "rtnl_lock();" not in debug_open,
+    )
+    failed += check(
+        "IES classification always uses the parent fm10k interface",
+        "struct fm10k_intfc *interface = netdev_priv(dev);" in main_source
+        and "fm10k_is_ies(interface)" in main_source
+        and "fm10k_is_ies(dev)" not in main_source
+        and "fm10k_is_ies(netdev)" not in netdev_source
+        and "fm10k_is_ies(dev)" not in netdev_source
+        and "netdev_priv(dev))->hw" not in main_source,
+    )
+    failed += check(
+        "Rx and IES Tx lengths are validated before DMA mapping",
+        "if (unlikely(!size || size > FM10K_RX_BUFSZ))" in fetch_rx
+        and fetch_rx.find("if (unlikely(!size || size > FM10K_RX_BUFSZ))")
+        < fetch_rx.find("dma_sync_single_range_for_cpu(")
+        and "pskb_may_pull(skb, sizeof(struct fm10k_ies))" in xmit_ring
+        and xmit_ring.find("pskb_may_pull(skb, sizeof(struct fm10k_ies))")
+        < xmit_ring.find("fm10k_tx_map(tx_ring, first)"),
+    )
+    iov_get = function_body(
+        iov_source, "struct fm10k_iov_data *fm10k_iov_data_get(",
+        "void fm10k_iov_data_put(",
+    )
+    iov_free = function_body(
+        iov_source, "static void fm10k_iov_free_data(",
+        "static s32 fm10k_iov_alloc_data(",
+    )
+    failed += check(
+        "SR-IOV data is unpublished and drained before destruction",
+        "struct fm10k_iov_data __rcu *iov_data" in header_source
+        and "atomic_inc(&iov_data->active_readers);" in iov_get
+        and 0 <= iov_get.find("rcu_read_lock();")
+        < iov_get.find("rcu_dereference(interface->iov_data);")
+        < iov_get.find("atomic_inc(&iov_data->active_readers);")
+        < iov_get.find("rcu_read_unlock();")
+        and "RCU_INIT_POINTER(interface->iov_data, NULL);" in
+        iov_free
+        and iov_free.find(
+            "RCU_INIT_POINTER(interface->iov_data, NULL);"
+        ) < iov_free.find(
+            "synchronize_rcu();"
+        ) < iov_free.find(
+            "wait_for_completion(&iov_data->readers_done);"
+        ) < iov_free.find(
+            "kfree(iov_data);"
+        )
+        and "rcu_assign_pointer(interface->iov_data, iov_data);" in
+        iov_source
+        and iov_source.count("rcu_read_lock();") == 1
+        and "rcu_read_lock();" not in pci_source
+        and "fm10k_iov_data_get(interface);" in pci_source
+        and "fm10k_iov_data_put(iov_data);" in pci_source
+        and "fault->func <= iov_data->num_vfs" in pci_source,
+    )
+    configure_iov = function_body(
+        iov_source, "int fm10k_iov_configure(",
+        "/**\n * fm10k_iov_update_stats",
+    )
+    enable_failure = configure_iov[configure_iov.find("pci_enable_sriov"):]
+    alloc_iov = function_body(
+        iov_source, "static s32 fm10k_iov_alloc_data(",
+        "void fm10k_iov_disable(",
+    )
+    failed += check(
+        "SR-IOV enable failure releases VF resources",
+        "fm10k_iov_free_data(pdev);" in enable_failure
+        and enable_failure.find("fm10k_iov_free_data(pdev);")
+        < enable_failure.find("return err;"),
+    )
+    failed += check(
+        "SR-IOV allocation validates VF count and hardware setup",
+        "num_vfs < 0 || num_vfs > hw->iov.total_vfs" in alloc_iov
+        and "err = fm10k_iov_resume_data(interface, iov_data);" in alloc_iov
+        and alloc_iov.find("if (err) {")
+        < alloc_iov.find("rcu_assign_pointer(interface->iov_data, iov_data);"),
+    )
+    resume_iov = function_body(
+        iov_source, "static int fm10k_iov_resume_data(",
+        "int fm10k_iov_resume(",
+    )
+    suspend_iov = function_body(
+        iov_source, "static void fm10k_iov_suspend_data(",
+        "void fm10k_iov_suspend(",
+    )
+    reset_vf = function_body(
+        iov_source, "static inline void fm10k_reset_vf_info(",
+        "int fm10k_ndo_set_vf_mac(",
+    )
+    handle_reset = function_body(
+        pci_source, "static int fm10k_handle_reset(",
+        "static void fm10k_detach_subtask(",
+    )
+    failed += check(
+        "reset propagates a fail-closed SR-IOV resume",
+        "err = hw->iov.ops.assign_resources" in resume_iov
+        and "err = hw->mac.ops.configure_dglort_map" in resume_iov
+        and "err = hw->iov.ops.assign_default_mac_vlan" in resume_iov
+        and "err = vf_info->mbx.ops.connect" in resume_iov
+        and "err_suspend:" in resume_iov
+        and "fm10k_iov_suspend_data(interface, iov_data);" in resume_iov
+        and 0 <= handle_reset.find("err = fm10k_iov_resume(interface->pdev);")
+        < handle_reset.find("fm10k_open(netdev)"),
+    )
+    failed += check(
+        "VF reset drains requests using the pre-reset GLORT",
+        "u16 glort = vf_info->glort;" in suspend_iov
+        and suspend_iov.find("u16 glort = vf_info->glort;")
+        < suspend_iov.find("hw->iov.ops.reset_lport(hw, vf_info);")
+        < suspend_iov.find("fm10k_clear_macvlan_queue(interface, glort, false);")
+        and "u16 glort = vf_info->glort;" in reset_vf
+        and reset_vf.find("u16 glort = vf_info->glort;")
+        < reset_vf.find("hw->iov.ops.reset_lport(hw, vf_info);")
+        < reset_vf.find("fm10k_clear_macvlan_queue(interface, glort, false);"),
+    )
+    failed += check(
+        "MAC/VLAN control-plane queue is bounded and selectively drained",
+        "FM10K_MACVLAN_QUEUE_MAX" in header_source
+        and "macvlan_requests_pending >= FM10K_MACVLAN_QUEUE_MAX" in
+        netdev_source
+        and "remove = r->mac.glort == glort;" in netdev_source
+        and "remove = vlans;" in netdev_source
+        and "macvlan_requests_pending--" in netdev_source
+        and "macvlan_requests_pending--" in pci_source
+        and "macvlan_requests_pending <\n\t\t\t    FM10K_MACVLAN_QUEUE_MAX" in
+        pci_source
+        and "fm10k_clear_all_macvlan_queue(interface);" in netdev_source
+        and pci_source.count("fm10k_clear_all_macvlan_queue(interface);") >= 2,
     )
     probe_start = pci_source.find("static int fm10k_probe(")
     probe_end = pci_source.find("/**\n * fm10k_remove", probe_start)
