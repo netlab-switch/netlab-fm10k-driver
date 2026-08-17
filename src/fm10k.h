@@ -282,6 +282,8 @@ enum fm10k_flags_t {
 #endif
 	FM10K_FLAG_UIO_REGISTERED,
 	FM10K_FLAG_IES_MODE,
+	/* Preserve the complete IES header even for this PF's own DGLORTs. */
+	FM10K_FLAG_IES_METADATA_MODE,
 	/* __FM10K_FLAGS_SIZE__ is used to calculate the size of
 	 * interface->flags and must be the last value in this
 	 * enumeration.
@@ -618,6 +620,12 @@ __be16 ies_type_trans(struct sk_buff *skb);
 static inline bool fm10k_is_ies(const struct fm10k_intfc *interface)
 {
 	return test_bit(FM10K_FLAG_IES_MODE, interface->flags);
+}
+
+static inline bool
+fm10k_is_ies_metadata(const struct fm10k_intfc *interface)
+{
+	return test_bit(FM10K_FLAG_IES_METADATA_MODE, interface->flags);
 }
 
 extern struct packet_type ies_packet_type;

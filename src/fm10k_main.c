@@ -533,12 +533,15 @@ static void fm10k_type_trans(struct fm10k_ring *rx_ring,
 				 false);
 #endif
 
-	/* If we are not an IES interface or are and the packet is data-plane
-	 * traffic (i.e. has a known DGLORT) then just use eth_type_trans
+	/* If we are not an IES interface, or the packet is ordinary data-plane
+	 * traffic for a known DGLORT, use eth_type_trans.  A dedicated PEP
+	 * broker may opt into metadata mode so that the timestamp and FTAG are
+	 * preserved even when the destination belongs to this PF.
 	 */
 	if (!fm10k_is_ies(interface) ||
-	    fm10k_glort_valid_pf(&interface->hw,
-				 le16_to_cpu(FM10K_CB(skb)->fi.w.dglort)))
+	    (!fm10k_is_ies_metadata(interface) &&
+	     fm10k_glort_valid_pf(&interface->hw,
+				  le16_to_cpu(FM10K_CB(skb)->fi.w.dglort))))
 		skb->protocol = eth_type_trans(skb, dev);
 	else
 		skb->protocol = ies_type_trans(skb);

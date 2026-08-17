@@ -388,6 +388,16 @@ def main() -> int:
         and "netdev_priv(dev))->hw" not in main_source,
     )
     failed += check(
+        "PEP metadata mode preserves FTAG without changing legacy IES semantics",
+        "FM10K_FLAG_IES_METADATA_MODE" in header_source
+        and '"ies-metadata"' in ethtool_source
+        and "if (metadata && !ies)" in ethtool_source
+        and "fm10k_is_ies_metadata(interface)" in main_source
+        and "(!fm10k_is_ies_metadata(interface) &&" in main_source
+        and "fm10k_glort_valid_pf" in main_source
+        and "if (reset_requested)" in ethtool_source,
+    )
+    failed += check(
         "Rx and IES Tx lengths are validated before DMA mapping",
         "if (unlikely(!size || size > FM10K_RX_BUFSZ))" in fetch_rx
         and fetch_rx.find("if (unlikely(!size || size > FM10K_RX_BUFSZ))")

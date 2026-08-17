@@ -131,11 +131,13 @@ enum fm10k_self_test_types {
 
 enum {
 	FM10K_PRV_FLAG_IES,
+	FM10K_PRV_FLAG_IES_METADATA,
 	FM10K_PRV_FLAG_LEN,
 };
 
 static const char fm10k_prv_flags[FM10K_PRV_FLAG_LEN][ETH_GSTRING_LEN] = {
 	"ies-tagging",
+	"ies-metadata",
 };
 
 static void __fm10k_add_stat_strings(u8 **p, const struct fm10k_stats stats[],
@@ -1090,6 +1092,8 @@ static u32 fm10k_get_priv_flags(struct net_device *netdev)
 
 	if (test_bit(FM10K_FLAG_IES_MODE, interface->flags))
 		priv_flags |= BIT(FM10K_PRV_FLAG_IES);
+	if (test_bit(FM10K_FLAG_IES_METADATA_MODE, interface->flags))
+		priv_flags |= BIT(FM10K_PRV_FLAG_IES_METADATA);
 
 	return priv_flags;
 }
@@ -1097,21 +1101,39 @@ static u32 fm10k_get_priv_flags(struct net_device *netdev)
 static int fm10k_set_priv_flags(struct net_device *netdev, u32 priv_flags)
 {
 	struct fm10k_intfc *interface = netdev_priv(netdev);
+	bool reset_requested = false;
+	bool ies = priv_flags & BIT(FM10K_PRV_FLAG_IES);
+	bool metadata = priv_flags & BIT(FM10K_PRV_FLAG_IES_METADATA);
 
 	if (priv_flags >= BIT(FM10K_PRV_FLAG_LEN))
 		return -EINVAL;
+	/* Metadata mode is a strict extension of IES framing. */
+	if (metadata && !ies)
+		return -EINVAL;
 
-	if (priv_flags & BIT(FM10K_PRV_FLAG_IES)) {
+	if (ies) {
 		/* we only support IES on PF */
 		if (interface->hw.mac.type == fm10k_mac_vf)
 			return -EINVAL;
 
 		if (!test_and_set_bit(FM10K_FLAG_IES_MODE, interface->flags))
-			set_bit(FM10K_FLAG_RESET_REQUESTED, interface->flags);
+			reset_requested = true;
 	} else {
 		if (test_and_clear_bit(FM10K_FLAG_IES_MODE, interface->flags))
-			set_bit(FM10K_FLAG_RESET_REQUESTED, interface->flags);
+			reset_requested = true;
 	}
+
+	if (metadata) {
+		if (!test_and_set_bit(FM10K_FLAG_IES_METADATA_MODE,
+				      interface->flags))
+			reset_requested = true;
+	} else if (test_and_clear_bit(FM10K_FLAG_IES_METADATA_MODE,
+				       interface->flags)) {
+		reset_requested = true;
+	}
+
+	if (reset_requested)
+		set_bit(FM10K_FLAG_RESET_REQUESTED, interface->flags);
 
 	return 0;
 }
